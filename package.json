@@ -1,0 +1,23 @@
+{
+  "name": "pagecall",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Real-time voice SRE incident commander on Twilio ConversationRelay, Cloudflare Workers, and Kubernetes.",
+  "license": "MIT",
+  "workspaces": [
+    "worker",
+    "web"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "dev": "npm run build -w web && npm run dev -w worker",
+    "dev:web": "npm run dev -w web",
+    "dev:worker": "npm run dev -w worker",
+    "build": "npm run build -w web && npm run build -w worker",
+    "typecheck": "npm run typecheck -w worker && npm run typecheck -w web",
+    "test": "npm run test -w worker",
+    "lint": "npm run typecheck"
+  }
+}

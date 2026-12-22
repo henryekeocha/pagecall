@@ -1,0 +1,351 @@
+import type { AppConfig } from "../config";
+import type { ClusterHealth, DeployHistory, DeployRevision } from "../types";
+import {
+  containerImage,
+  ownedByDeployment,
+  podView,
+  replicaRevision,
+  summarizeDeploys,
+  summarizeHealth,
+  summarizeLogs,
+  warningEventLines,
+} from "./summarize";
+import type {
+  ClusterClient,
+  K8sDeployment,
+  K8sEvent,
+  K8sList,
+  K8sPod,
+  K8sReplicaSet,
+} from "./types";
+
+export class K8sApiError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+  ) {
+    super(message);
+  }
+}
+
+export class K8sClient implements ClusterClient {
+  constructor(
+    private readonly options: {
+      apiUrl: string;
+      token: string;
+      namespace: string;
+      deployment: string;
+      fetchImpl?: typeof fetch;
+    },
+  ) {}
+
+  private get fetchImpl(): typeof fetch {
+    return this.options.fetchImpl ?? fetch;
+  }
+
+  private url(path: string): string {
+    return `${this.options.apiUrl.replace(/\/$/, "")}${path}`;
+  }
+
+  async request<T>(path: string, init: RequestInit = {}): Promise<T> {
+    const headers = new Headers(init.headers);
+    headers.set("Authorization", `Bearer ${this.options.token}`);
+    if (!headers.has("Accept")) headers.set("Accept", "application/json");
+    const response = await this.fetchImpl(this.url(path), { ...init, headers });
+    if (!response.ok) {
+      const text = await response.text();
+      throw new K8sApiError(
+        `Kubernetes API ${response.status} for ${path}: ${text.slice(0, 240)}`,
+        response.status,
+      );
+    }
+    if (response.status === 204) return undefined as T;
+    const contentType = response.headers.get("content-type") ?? "";
+    if (contentType.includes("application/json")) {
+      return (await response.json()) as T;
+    }
+    return (await response.text()) as T;
+  }
+
+  private ns(): string {
+    return this.options.namespace;
+  }
+
+  private deployName(deployment?: string): string {
+    return deployment || this.options.deployment;
+  }
+
+  async getDeployment(name?: string): Promise<K8sDeployment> {
+    return this.request<K8sDeployment>(
+      `/apis/apps/v1/namespaces/${this.ns()}/deployments/${this.deployName(name)}`,
+    );
+  }
+
+  async listReplicaSets(): Promise<K8sReplicaSet[]> {
+    const list = await this.request<K8sList<K8sReplicaSet>>(
+      `/apis/apps/v1/namespaces/${this.ns()}/replicasets`,
+    );
+    return list.items ?? [];
+  }
+
+  async listPods(deployment?: string): Promise<K8sPod[]> {
+    const name = this.deployName(deployment);
+    const list = await this.request<K8sList<K8sPod>>(
+      `/api/v1/namespaces/${this.ns()}/pods?labelSelector=${encodeURIComponent(`app=${name}`)}`,
+    );
+    return list.items ?? [];
+  }
+
+  async listEvents(): Promise<K8sEvent[]> {
+    const list = await this.request<K8sList<K8sEvent>>(
+      `/api/v1/namespaces/${this.ns()}/events`,
+    );
+    return list.items ?? [];
+  }
+
+  async readPodLog(podName: string, tailLines = 40): Promise<string> {
+    return this.request<string>(
+      `/api/v1/namespaces/${this.ns()}/pods/${podName}/log?tailLines=${tailLines}&timestamps=false`,
+      { headers: { Accept: "text/plain" } },
+    );
+  }
+
+  async getHealth(deployment?: string): Promise<ClusterHealth> {
+    const name = this.deployName(deployment);
+    const [dep, pods, events] = await Promise.all([
+      this.getDeployment(name),
+      this.listPods(name),
+      this.listEvents(),
+    ]);
+    const views = pods.map(podView);
+    const desired = dep.spec?.replicas ?? 0;
+    const ready = dep.status?.readyReplicas ?? views.filter((pod) => pod.ready).length;
+    const health: Omit<ClusterHealth, "summary"> = {
+      mode: "live",
+      namespace: this.ns(),
+      deployment: name,
+      desiredReplicas: desired,
+      readyReplicas: ready,
+      availableReplicas: dep.status?.availableReplicas ?? ready,
+      revision: replicaRevision(dep.metadata),
+      image: containerImage(dep.spec?.template),
+      healthy: desired > 0 && ready === desired && views.every((pod) => pod.ready),
+      pods: views,
+      warningEvents: warningEventLines(events, name),
+    };
+    return { ...health, summary: summarizeHealth(health) };
+  }
+
+  async inspectDeploys(deployment?: string): Promise<DeployHistory> {
+    const name = this.deployName(deployment);
+    const [dep, replicaSets] = await Promise.all([
+      this.getDeployment(name),
+      this.listReplicaSets(),
+    ]);
+    const currentRevision = replicaRevision(dep.metadata);
+    const revisions: DeployRevision[] = replicaSets
+      .filter((rs) => ownedByDeployment(rs, dep))
+      .map((rs) => ({
+        revision: replicaRevision(rs.metadata),
+        replicaSet: rs.metadata?.name ?? "unknown",
+        image: containerImage(rs.spec?.template),
+        replicas: rs.status?.replicas ?? rs.spec?.replicas ?? 0,
+        createdAt: rs.metadata?.creationTimestamp ?? "",
+        changeCause:
+          rs.metadata?.annotations?.["kubernetes.io/change-cause"] ??
+          dep.metadata?.annotations?.["kubernetes.io/change-cause"] ??
+          "",
+        current: replicaRevision(rs.metadata) === currentRevision,
+      }))
+      .sort((a, b) => Number(b.revision) - Number(a.revision));
+    const history = { deployment: name, revisions };
+    return { ...history, summary: summarizeDeploys(history) };
+  }
+
+  async readErrorLogs(deployment?: string): Promise<{ summary: string; lines: string[] }> {
+    const pods = await this.listPods(deployment);
+    const unhealthy = pods.filter((pod) => {
+      const view = podView(pod);
+      return !view.ready || view.restarts > 0 || view.phase !== "Running";
+    });
+    const targets = (unhealthy.length ? unhealthy : pods).slice(0, 3);
+    const lines: string[] = [];
+    for (const pod of targets) {
+      const name = pod.metadata?.name;
+      if (!name) continue;
+      try {
+        const log = await this.readPodLog(name);
+        for (const line of log.split("\n")) {
+          if (/error|fatal|panic|fail|exception|crash/i.test(line)) {
+            lines.push(`${name}: ${line.trim()}`);
+          }
+        }
+      } catch (error) {
+        lines.push(
+          `${name}: unable to read logs (${error instanceof Error ? error.message : "unknown error"})`,
+        );
+      }
+    }
+    return { summary: summarizeLogs(lines), lines: lines.slice(0, 20) };
+  }
+
+  previousReplicaSet(
+    deployment: K8sDeployment,
+    replicaSets: K8sReplicaSet[],
+  ): K8sReplicaSet | null {
+    const current = Number(replicaRevision(deployment.metadata) || "0");
+    const owned = replicaSets
+      .filter((rs) => ownedByDeployment(rs, deployment))
+      .map((rs) => ({ rs, revision: Number(replicaRevision(rs.metadata) || "0") }))
+      .filter((item) => item.revision > 0 && item.revision < current)
+      .sort((a, b) => b.revision - a.revision);
+    return owned[0]?.rs ?? null;
+  }
+
+  buildRollbackPatch(previous: K8sReplicaSet, fromRevision: string): Record<string, unknown> {
+    const template = structuredClone(previous.spec?.template ?? {});
+    if (template.metadata?.labels) {
+      delete template.metadata.labels["pod-template-hash"];
+    }
+    return {
+      metadata: {
+        annotations: {
+          "kubernetes.io/change-cause": `rollback to revision ${replicaRevision(previous.metadata)} from ${fromRevision}`,
+        },
+      },
+      spec: { template },
+    };
+  }
+
+  async rollback(deployment?: string): Promise<{ summary: string; revision: string }> {
+    const name = this.deployName(deployment);
+    const [dep, replicaSets] = await Promise.all([
+      this.getDeployment(name),
+      this.listReplicaSets(),
+    ]);
+    const previous = this.previousReplicaSet(dep, replicaSets);
+    if (!previous) {
+      throw new Error(`No previous ReplicaSet revision found for ${name}.`);
+    }
+    const fromRevision = replicaRevision(dep.metadata);
+    const patch = this.buildRollbackPatch(previous, fromRevision);
+    await this.request(
+      `/apis/apps/v1/namespaces/${this.ns()}/deployments/${name}`,
+      {
+        method: "PATCH",
+        headers: { "Content-Type": "application/strategic-merge-patch+json" },
+        body: JSON.stringify(patch),
+      },
+    );
+    const revision = replicaRevision(previous.metadata);
+    return {
+      revision,
+      summary: `Patched ${name} back to ReplicaSet revision ${revision}. Watch ready replicas climb as pods restart.`,
+    };
+  }
+
+  async scale(
+    deployment: string,
+    replicas: number,
+  ): Promise<{ summary: string; replicas: number }> {
+    if (!Number.isInteger(replicas) || replicas < 0 || replicas > 20) {
+      throw new Error("Replica count must be an integer between 0 and 20.");
+    }
+    const name = this.deployName(deployment);
+    await this.request(`/apis/apps/v1/namespaces/${this.ns()}/deployments/${name}/scale`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/merge-patch+json" },
+      body: JSON.stringify({ spec: { replicas } }),
+    });
+    return {
+      replicas,
+      summary: `Scaled ${name} to ${replicas} replicas.`,
+    };
+  }
+
+  async injectFault(): Promise<void> {
+    const name = this.options.deployment;
+    const patch = {
+      metadata: {
+        annotations: {
+          "kubernetes.io/change-cause": "fault inject checkout-api v2.0.0-rc1 missing CHECKOUT_DB_DSN",
+        },
+      },
+      spec: {
+        template: {
+          metadata: {
+            labels: { app: name },
+          },
+          spec: {
+            containers: [
+              {
+                name,
+                image: "public.ecr.aws/docker/library/busybox:1.36",
+                command: [
+                  "sh",
+                  "-c",
+                  "echo 'FATAL: missing required environment variable CHECKOUT_DB_DSN' >&2; echo 'panic: checkout-api cannot open database connection pool' >&2; exit 1",
+                ],
+              },
+            ],
+          },
+        },
+      },
+    };
+    await this.request(`/apis/apps/v1/namespaces/${this.ns()}/deployments/${name}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/strategic-merge-patch+json" },
+      body: JSON.stringify(patch),
+    });
+  }
+
+  async resetHealthy(): Promise<void> {
+    const name = this.options.deployment;
+    const patch = {
+      metadata: {
+        annotations: {
+          "kubernetes.io/change-cause": "reset checkout-api to healthy v1.4.2",
+        },
+      },
+      spec: {
+        replicas: 3,
+        template: {
+          metadata: {
+            labels: { app: name },
+          },
+          spec: {
+            containers: [
+              {
+                name,
+                image: "public.ecr.aws/nginx/nginx:1.27-alpine",
+                ports: [{ containerPort: 80 }],
+                readinessProbe: {
+                  httpGet: { path: "/", port: 80 },
+                  periodSeconds: 5,
+                },
+              },
+            ],
+          },
+        },
+      },
+    };
+    await this.request(`/apis/apps/v1/namespaces/${this.ns()}/deployments/${name}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/strategic-merge-patch+json" },
+      body: JSON.stringify(patch),
+    });
+  }
+}
+
+export function createLiveClient(config: AppConfig, fetchImpl?: typeof fetch): K8sClient {
+  if (!config.k8sApiUrl || !config.k8sBearerToken) {
+    throw new Error("Live Kubernetes mode requires K8S_API_URL and K8S_BEARER_TOKEN.");
+  }
+  return new K8sClient({
+    apiUrl: config.k8sApiUrl,
+    token: config.k8sBearerToken,
+    namespace: config.k8sNamespace,
+    deployment: config.k8sDeployment,
+    fetchImpl,
+  });
+}

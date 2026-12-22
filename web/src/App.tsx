@@ -1,0 +1,375 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import { useIncidentSocket } from "./hooks/useIncidentSocket";
+import { injectFault, resetHealthy, simSocketUrl, triggerCall } from "./lib/api";
+import type { IncidentSnapshot, TranscriptTurn } from "./types";
+
+function formatMttr(ms: number | null): string {
+  if (ms === null) return "00:00";
+  const total = Math.max(0, Math.floor(ms / 1000));
+  const minutes = String(Math.floor(total / 60)).padStart(2, "0");
+  const seconds = String(total % 60).padStart(2, "0");
+  return `${minutes}:${seconds}`;
+}
+
+function statusTone(status: IncidentSnapshot["status"]): string {
+  if (status === "recovered") return "bg-emerald-500/15 text-emerald-300 border-emerald-400/30";
+  if (status === "escalated") return "bg-cyan-500/15 text-cyan-300 border-cyan-400/30";
+  if (status === "idle") return "bg-slate-500/15 text-slate-300 border-slate-400/30";
+  return "bg-amber-500/15 text-amber-300 border-amber-400/30";
+}
+
+export default function App() {
+  const { snapshot, setSnapshot, connected, error, partial } = useIncidentSocket();
+  const [phone, setPhone] = useState("");
+  const [busy, setBusy] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [simOn, setSimOn] = useState(false);
+  const [simText, setSimText] = useState("What's the status of checkout-api?");
+  const [now, setNow] = useState(Date.now());
+  const simRef = useRef<WebSocket | null>(null);
+  const transcriptPane = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), 250);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  useEffect(() => {
+    if (!notice) return;
+    const timer = window.setTimeout(() => setNotice(null), 6000);
+    return () => window.clearTimeout(timer);
+  }, [notice]);
+
+  useEffect(() => {
+    const pane = transcriptPane.current;
+    if (pane) pane.scrollTop = pane.scrollHeight;
+  }, [snapshot?.transcripts.length, partial?.text]);
+
+  const mttr = useMemo(() => {
+    if (!snapshot?.startedAt) return null;
+    const end = snapshot.recoveredAt ?? now;
+    return end - snapshot.startedAt;
+  }, [snapshot, now]);
+
+  const turns: TranscriptTurn[] = [
+    ...(snapshot?.transcripts ?? []),
+    ...(partial ? [partial] : []),
+  ];
+
+  async function run(label: string, fn: () => Promise<IncidentSnapshot>) {
+    setBusy(label);
+    setNotice(null);
+    try {
+      const next = await fn();
+      setSnapshot(next);
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : "Action failed");
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  function connectSimulator(incidentId: string) {
+    simRef.current?.close();
+    const socket = new WebSocket(simSocketUrl(incidentId));
+    simRef.current = socket;
+    socket.onopen = () => {
+      socket.send(
+        JSON.stringify({
+          type: "setup",
+          callSid: "SIM-LOCAL",
+          from: "+15555550100",
+          to: "+15555550199",
+          direction: "inbound",
+        }),
+      );
+      setSimOn(true);
+    };
+    socket.onclose = () => setSimOn(false);
+  }
+
+  async function sendSimPrompt() {
+    if (!snapshot || snapshot.incidentId === "STANDBY") {
+      setNotice("Inject a SEV1 fault before starting the simulator.");
+      return;
+    }
+    if (!simRef.current || simRef.current.readyState !== WebSocket.OPEN) {
+      connectSimulator(snapshot.incidentId);
+      await new Promise((resolve) => setTimeout(resolve, 250));
+    }
+    simRef.current?.send(
+      JSON.stringify({ type: "prompt", voicePrompt: simText, last: true }),
+    );
+  }
+
+  function bargeIn() {
+    simRef.current?.send(
+      JSON.stringify({
+        type: "interrupt",
+        utteranceUntilInterrupt: "Hold on",
+        durationUntilInterruptMs: 200,
+      }),
+    );
+  }
+
+  const ready = snapshot?.cluster.readyReplicas ?? 0;
+  const desired = snapshot?.cluster.desiredReplicas ?? 0;
+  const replicaPct = desired > 0 ? Math.round((ready / desired) * 100) : 0;
+  const replicaFill = snapshot?.cluster.healthy ? Math.max(replicaPct, 8) : Math.max(replicaPct, 100);
+
+  return (
+    <div className="min-h-screen px-4 py-4 md:px-6">
+      <header className="mb-4 flex flex-col gap-3 rounded-2xl border border-[var(--line)] bg-[var(--panel)]/90 px-4 py-3 md:flex-row md:items-center md:justify-between">
+        <div>
+          <div className="text-xs uppercase tracking-[0.24em] text-[var(--muted)]">pagecall</div>
+          <div className="mt-1 flex flex-wrap items-center gap-2">
+            <h1 className="text-xl font-semibold">{snapshot?.title ?? "War Room"}</h1>
+            <span className="mono rounded-md border border-[var(--line)] px-2 py-0.5 text-xs text-[var(--cyan)]">
+              {snapshot?.incidentId ?? "loading"}
+            </span>
+          </div>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="rounded-full border border-red-400/30 bg-red-500/15 px-3 py-1 text-xs font-semibold text-red-300">
+            {snapshot?.severity ?? "SEV1"}
+          </span>
+          <span className={`rounded-full border px-3 py-1 text-xs font-semibold uppercase ${statusTone(snapshot?.status ?? "idle")}`}>
+            {snapshot?.status ?? "idle"}
+          </span>
+          <span className="mono rounded-md border border-[var(--line)] bg-black/20 px-3 py-1 text-sm">
+            MTTR {formatMttr(mttr)}
+          </span>
+          <span className={`rounded-md px-3 py-1 text-xs font-semibold ${snapshot?.k8sMode === "live" ? "bg-emerald-500/15 text-emerald-300" : "bg-cyan-500/15 text-cyan-300"}`}>
+            {snapshot?.k8sMode === "live" ? "LIVE K8S" : "SANDBOX"}
+          </span>
+          <span className={`text-xs ${connected ? "text-emerald-300" : "text-[var(--muted)]"}`}>
+            {connected ? "UI stream live" : "UI stream idle"}
+          </span>
+        </div>
+      </header>
+
+      <main className="grid gap-4 xl:grid-cols-[1.15fr_0.95fr_0.8fr]">
+        <section className="rounded-2xl border border-[var(--line)] bg-[var(--panel)] p-4">
+          <div className="mb-3 flex items-center justify-between">
+            <h2 className="text-sm font-semibold uppercase tracking-[0.18em] text-[var(--muted)]">Live Voice Transcript</h2>
+            <span className="text-xs text-[var(--muted)]">{snapshot?.callActive ? "call active" : "no active call"}</span>
+          </div>
+          <div ref={transcriptPane} className="h-[520px] space-y-3 overflow-y-auto pr-1">
+            {turns.length === 0 && (
+              <p className="text-sm text-[var(--muted)]">
+                Inject a fault, then place a call or use the ConversationRelay simulator.
+              </p>
+            )}
+            {turns.map((turn) => (
+              <article
+                key={`${turn.id}-${turn.ts}-${turn.text}`}
+                className={`rounded-xl border px-3 py-2 ${
+                  turn.role === "caller"
+                    ? "border-cyan-400/20 bg-cyan-500/10"
+                    : turn.role === "agent"
+                      ? "border-amber-400/20 bg-amber-500/10"
+                      : "border-[var(--line)] bg-black/20"
+                }`}
+              >
+                <div className="mb-1 flex items-center justify-between text-[11px] uppercase tracking-[0.16em] text-[var(--muted)]">
+                  <span>{turn.role}</span>
+                  <span>
+                    {turn.interrupted ? "barge-in" : turn.partial ? "streaming" : new Date(turn.ts).toLocaleTimeString()}
+                  </span>
+                </div>
+                <p className="text-sm leading-6">{turn.text}</p>
+              </article>
+            ))}
+          </div>
+        </section>
+
+        <section className="space-y-4">
+          <div className="rounded-2xl border border-[var(--line)] bg-[var(--panel)] p-4">
+            <h2 className="mb-3 text-sm font-semibold uppercase tracking-[0.18em] text-[var(--muted)]">
+              Tool Execution & Audit
+            </h2>
+            <div className="max-h-[320px] space-y-2 overflow-y-auto pb-2">
+              {(snapshot?.tools ?? []).length === 0 && (
+                <p className="text-sm text-[var(--muted)]">No tools have run on this incident yet.</p>
+              )}
+              {(snapshot?.tools ?? []).map((tool) => (
+                <div key={tool.id} className="rounded-xl border border-[var(--line)] bg-[var(--panel-2)] px-3 py-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="mono text-xs text-[var(--cyan)]">{tool.name}</span>
+                    <span className={`text-xs ${tool.ok ? "text-emerald-300" : "text-red-300"}`}>
+                      {tool.ok ? "ok" : "blocked"} · {tool.latencyMs} ms
+                    </span>
+                  </div>
+                  <p className="mt-1 text-sm text-[var(--muted)]">{tool.summary}</p>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          <div className="rounded-2xl border border-[var(--line)] bg-[var(--panel)] p-4">
+            <div className="mb-3 flex items-center justify-between">
+              <h2 className="text-sm font-semibold uppercase tracking-[0.18em] text-[var(--muted)]">
+                Cluster Health & Rollout
+              </h2>
+              <span className={`text-xs font-semibold ${snapshot?.cluster.healthy ? "text-emerald-300" : "text-red-300"}`}>
+                {snapshot?.cluster.healthy ? "HEALTHY" : "DEGRADED"}
+              </span>
+            </div>
+            <div className="mb-3">
+              <div className="mb-1 flex justify-between text-xs text-[var(--muted)]">
+                <span>
+                  {ready}/{desired} ready · rev {snapshot?.cluster.revision ?? "-"}
+                </span>
+                <span className="mono">{snapshot?.cluster.image}</span>
+              </div>
+              <div className="h-2.5 overflow-hidden rounded-full bg-slate-800 ring-1 ring-white/10">
+                <div
+                  className={`h-full transition-all duration-500 ${snapshot?.cluster.healthy ? "bg-emerald-400" : "bg-red-500"}`}
+                  style={{ width: `${replicaFill}%` }}
+                />
+              </div>
+            </div>
+            <div className="space-y-2">
+              {(snapshot?.cluster.pods ?? []).map((pod) => (
+                <div key={pod.name} className="flex items-center justify-between rounded-lg border border-[var(--line)] px-3 py-2 text-xs">
+                  <span className="mono truncate">{pod.name}</span>
+                  <span className={pod.ready ? "text-emerald-300" : "text-red-300"}>
+                    {pod.reason || pod.phase} · {pod.restarts} restarts
+                  </span>
+                </div>
+              ))}
+            </div>
+            <div className="mt-3 space-y-1">
+              {(snapshot?.deploys.revisions ?? []).map((rev) => (
+                <div key={rev.replicaSet} className="text-xs text-[var(--muted)]">
+                  rev {rev.revision} · {rev.image} · {rev.changeCause || "no change cause"}
+                  {rev.current ? " · current" : ""}
+                </div>
+              ))}
+            </div>
+          </div>
+        </section>
+
+        <section className="space-y-4">
+          <div className="rounded-2xl border border-[var(--line)] bg-[var(--panel)] p-4">
+            <h2 className="mb-3 text-sm font-semibold uppercase tracking-[0.18em] text-[var(--muted)]">
+              Safety Guardrail
+            </h2>
+            <div className="rounded-xl border border-amber-400/30 bg-amber-500/10 p-4 text-center">
+              <div className="text-xs uppercase tracking-[0.2em] text-amber-200">Verbal confirmation PIN</div>
+              <div className="mono mt-2 text-4xl font-semibold tracking-[0.4em] text-amber-300">
+                {snapshot?.pin ?? "----"}
+              </div>
+              <p className="mt-2 text-xs text-[var(--muted)]">
+                Rollback and scale stay blocked until the caller reads this PIN back.
+              </p>
+            </div>
+            <div className="mt-3 max-h-[180px] space-y-2 overflow-y-auto">
+              {(snapshot?.guardrails ?? []).length === 0 && (
+                <p className="text-sm text-[var(--muted)]">No mutating actions attempted yet.</p>
+              )}
+              {(snapshot?.guardrails ?? []).map((event) => (
+                <div key={event.id} className="rounded-lg border border-[var(--line)] px-3 py-2 text-xs">
+                  <span className={event.allowed ? "text-emerald-300" : "text-red-300"}>
+                    {event.allowed ? "ALLOWED" : "REJECTED"}
+                  </span>{" "}
+                  {event.detail}
+                </div>
+              ))}
+            </div>
+            {snapshot?.escalation && (
+              <div className="mt-3 rounded-lg border border-cyan-400/30 bg-cyan-500/10 px-3 py-2 text-sm text-cyan-200">
+                Escalated: {snapshot.escalation.reason}
+              </div>
+            )}
+          </div>
+
+          <div className="rounded-2xl border border-[var(--line)] bg-[var(--panel)] p-4">
+            <h2 className="mb-3 text-sm font-semibold uppercase tracking-[0.18em] text-[var(--muted)]">
+              ConversationRelay Simulator
+            </h2>
+            <p className="mb-3 text-xs leading-5 text-[var(--muted)]">
+              Review the full voice loop without a phone. Connect, send a prompt, then barge in while the commander is speaking.
+            </p>
+            <textarea
+              value={simText}
+              onChange={(event) => setSimText(event.target.value)}
+              className="mb-2 h-20 w-full rounded-lg border border-[var(--line)] bg-black/30 px-3 py-2 text-sm outline-none"
+            />
+            <div className="flex flex-wrap gap-2">
+              <button
+                className="rounded-lg bg-cyan-400 px-3 py-2 text-sm font-semibold text-slate-950"
+                onClick={() => void sendSimPrompt()}
+              >
+                {simOn ? "Send prompt" : "Connect and send"}
+              </button>
+              <button
+                className="rounded-lg border border-[var(--line)] px-3 py-2 text-sm"
+                onClick={bargeIn}
+              >
+                Barge in
+              </button>
+            </div>
+          </div>
+        </section>
+      </main>
+
+      <footer className="mt-4 rounded-2xl border border-[var(--line)] bg-[var(--panel)] p-4">
+        <div className="flex flex-col gap-3 lg:flex-row lg:items-end lg:justify-between">
+          <div className="flex flex-wrap gap-2">
+            <button
+              className="rounded-lg bg-red-500 px-4 py-2 text-sm font-semibold text-white disabled:opacity-50"
+              disabled={Boolean(busy)}
+              onClick={() => void run("inject", injectFault)}
+            >
+              {busy === "inject" ? "Injecting..." : "Inject SEV1 Fault"}
+            </button>
+            <button
+              className="rounded-lg bg-emerald-400 px-4 py-2 text-sm font-semibold text-slate-950 disabled:opacity-50"
+              disabled={Boolean(busy)}
+              onClick={() => void run("reset", resetHealthy)}
+            >
+              {busy === "reset" ? "Resetting..." : "Reset Healthy"}
+            </button>
+          </div>
+          <div className="flex flex-1 flex-col gap-2 lg:max-w-xl">
+            <label className="text-xs uppercase tracking-[0.16em] text-[var(--muted)]">
+              Trigger outbound call
+            </label>
+            <div className="flex flex-col gap-2 sm:flex-row">
+              <input
+                value={phone}
+                onChange={(event) => setPhone(event.target.value)}
+                placeholder="Judge phone number, E.164"
+                className="w-full flex-1 rounded-lg border border-[var(--line)] bg-black/30 px-3 py-2 text-sm outline-none"
+              />
+              <button
+                className="rounded-lg bg-amber-400 px-4 py-2 text-sm font-semibold whitespace-nowrap text-slate-950 disabled:opacity-50"
+                disabled={Boolean(busy)}
+                onClick={() =>
+                  void run("call", async () => {
+                    const result = await triggerCall(phone);
+                    if (result.call && typeof result.call === "object" && "skipped" in result.call) {
+                      setNotice(String((result.call as { reason?: string }).reason ?? "Call skipped"));
+                    }
+                    return result;
+                  })
+                }
+              >
+                {busy === "call" ? "Calling..." : "Trigger Outbound Call"}
+              </button>
+            </div>
+            {(error || notice) && (
+              <p className="rounded-lg border border-amber-400/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-100">
+                {error || notice}
+              </p>
+            )}
+            <p className="text-xs text-[var(--muted)]">
+              Outbound calls need Twilio credentials and a public URL. Local review can use the simulator instead.
+            </p>
+          </div>
+        </div>
+      </footer>
+    </div>
+  );
+}

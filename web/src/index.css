@@ -1,0 +1,44 @@
+@import "tailwindcss";
+
+:root {
+  color-scheme: dark;
+  --bg: #07090d;
+  --panel: #0e141d;
+  --panel-2: #121a26;
+  --line: #223044;
+  --text: #e7eef8;
+  --muted: #b7c5d8;
+  --amber: #f0b429;
+  --red: #ff5d5d;
+  --green: #3dd68c;
+  --cyan: #5cc8ff;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  min-height: 100%;
+}
+
+body {
+  margin: 0;
+  background:
+    radial-gradient(1200px 500px at 10% -10%, rgba(92, 200, 255, 0.08), transparent 50%),
+    radial-gradient(900px 400px at 100% 0%, rgba(240, 180, 41, 0.08), transparent 45%),
+    var(--bg);
+  color: var(--text);
+  font-family: "IBM Plex Sans", sans-serif;
+}
+
+button,
+input {
+  font: inherit;
+}
+
+.mono {
+  font-family: "IBM Plex Mono", ui-monospace, monospace;
+}

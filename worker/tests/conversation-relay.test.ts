@@ -1,0 +1,135 @@
+import { describe, expect, it } from "vitest";
+import type { LlmClient, LlmStreamEvent, LlmStreamRequest } from "../src/llm/types";
+import { parseRelayMessage, textToken } from "../src/twilio/protocol";
+import { ConversationSession } from "../src/twilio/session";
+import { buildConversationRelayTwiml } from "../src/twilio/twiml";
+import { loadConfig } from "../src/config";
+import type { Env } from "../src/env";
+import { createHealthySandbox, SandboxK8sClient, MemorySandboxStore } from "../src/k8s/sandbox";
+
+class SlowClient implements LlmClient {
+  readonly provider = "demo" as const;
+  aborted = false;
+  tokensYielded = 0;
+
+  async *stream(request: LlmStreamRequest): AsyncIterable<LlmStreamEvent> {
+    const tokens = ["Checkout ", "API ", "is ", "failing."];
+    for (const token of tokens) {
+      if (request.signal?.aborted) {
+        this.aborted = true;
+        return;
+      }
+      this.tokensYielded += 1;
+      yield { type: "token", token };
+      await new Promise((resolve) => setTimeout(resolve, 40));
+    }
+    if (request.signal?.aborted) {
+      this.aborted = true;
+      return;
+    }
+    yield { type: "done" };
+  }
+}
+
+function hooks(sent: unknown[]) {
+  const store = new MemorySandboxStore(createHealthySandbox());
+  const cluster = new SandboxK8sClient(store);
+  return {
+    sendRelay: (payload: unknown) => {
+      sent.push(payload);
+    },
+    onTranscript: () => undefined,
+    onBargeIn: () => undefined,
+    onTool: () => undefined,
+    onSetup: () => undefined,
+    toolRuntime: () => ({
+      pin: "4821",
+      cluster,
+      defaultDeployment: "checkout-api",
+      callerPhone: "+15555550100",
+      sendPostmortem: async () => ({ summary: "skipped", skipped: true }),
+      onGuardrail: () => undefined,
+      onEscalate: () => undefined,
+    }),
+    systemPrompt: () => "You are an SRE.",
+  };
+}
+
+describe("ConversationRelay protocol", () => {
+  it("parses setup, prompt, interrupt, dtmf, and error events", () => {
+    expect(parseRelayMessage(JSON.stringify({ type: "setup", callSid: "CA123", from: "+1555" }))).toMatchObject({
+      type: "setup",
+      callSid: "CA123",
+    });
+    expect(
+      parseRelayMessage(JSON.stringify({ type: "prompt", voicePrompt: "status please", last: true })),
+    ).toMatchObject({ type: "prompt", voicePrompt: "status please", last: true });
+    expect(
+      parseRelayMessage(
+        JSON.stringify({ type: "interrupt", utteranceUntilInterrupt: "Checkout API", durationUntilInterruptMs: 420 }),
+      ),
+    ).toMatchObject({ type: "interrupt", utteranceUntilInterrupt: "Checkout API" });
+    expect(parseRelayMessage(JSON.stringify({ type: "dtmf", digit: "4" }))).toMatchObject({
+      type: "dtmf",
+      digit: "4",
+    });
+    expect(parseRelayMessage(JSON.stringify({ type: "error", description: "boom" }))).toMatchObject({
+      type: "error",
+    });
+  });
+
+  it("emits ConversationRelay text tokens", () => {
+    expect(textToken("Ready.", false)).toEqual({
+      type: "text",
+      token: "Ready.",
+      last: false,
+      interruptible: true,
+    });
+  });
+
+  it("returns TwiML with barge-in enabled and a wss ConversationRelay URL", () => {
+    const config = loadConfig({
+      PUBLIC_BASE_URL: "https://commander.example.workers.dev",
+    } as Env);
+    const twiml = buildConversationRelayTwiml({
+      config,
+      incidentId: "INC-1",
+      greeting: "Incident commander on the line.",
+    });
+    expect(twiml).toContain("<ConversationRelay");
+    expect(twiml).toContain('interruptible="true"');
+    expect(twiml).toContain('url="wss://commander.example.workers.dev/ws/call/INC-1"');
+    expect(twiml).toContain("welcomeGreeting=");
+  });
+
+  it("aborts an in-flight LLM stream on barge-in and records what the caller heard", async () => {
+    const llm = new SlowClient();
+    const sent: unknown[] = [];
+    const bargeIns: string[] = [];
+    const session = new ConversationSession(llm, {
+      ...hooks(sent),
+      onBargeIn: (heard) => {
+        bargeIns.push(heard);
+      },
+    });
+
+    const turn = session.handle({
+      type: "prompt",
+      voicePrompt: "What is going on?",
+      last: true,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    await session.handle({
+      type: "interrupt",
+      utteranceUntilInterrupt: "Checkout ",
+      durationUntilInterruptMs: 180,
+    });
+    await turn;
+
+    expect(llm.aborted || llm.tokensYielded < 4).toBe(true);
+    expect(session.heardText).toBe("Checkout ");
+    expect(bargeIns).toEqual(["Checkout "]);
+    const lastTokens = sent.filter((item) => (item as { last?: boolean }).last === true);
+    expect(lastTokens.length).toBe(0);
+  });
+});

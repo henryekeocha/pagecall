@@ -1,0 +1,36 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: checkout-api
+  namespace: incident-demo
+  labels:
+    app: checkout-api
+  annotations:
+    kubernetes.io/change-cause: rollout checkout-api v2.0.0-rc1 with missing CHECKOUT_DB_DSN
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: checkout-api
+  template:
+    metadata:
+      labels:
+        app: checkout-api
+    spec:
+      containers:
+        - name: checkout-api
+          image: public.ecr.aws/docker/library/busybox:1.36
+          command:
+            - sh
+            - -c
+            - |
+              echo "FATAL: missing required environment variable CHECKOUT_DB_DSN" >&2
+              echo "panic: checkout-api cannot open database connection pool" >&2
+              exit 1
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              cpu: 50m
+              memory: 32Mi

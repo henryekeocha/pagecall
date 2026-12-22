@@ -1,0 +1,564 @@
+import { DurableObject } from "cloudflare:workers";
+import { loadConfig, type AppConfig } from "../config";
+import type { Env } from "../env";
+import { json } from "../http";
+import { createClusterClient } from "../k8s/factory";
+import { createLlmClient } from "../llm/factory";
+import { buildSystemPrompt } from "../llm/prompt";
+import { formatCallerContext } from "../memory/format";
+import { callDurationExceeded } from "../security/rate-limit";
+import { sendSms } from "../twilio/rest";
+import { ConversationSession } from "../twilio/session";
+import type {
+  EscalationRecord,
+  GuardrailEvent,
+  IncidentSnapshot,
+  IncidentStatus,
+  ToolAuditEvent,
+  TranscriptTurn,
+  UiEvent,
+} from "../types";
+import type { CallerMemory } from "./caller-memory";
+
+interface SocketAttachment {
+  role: "call" | "ui" | "sim";
+}
+
+interface InitPayload {
+  incidentId: string;
+  pin: string;
+  service: string;
+  title: string;
+  injectFault: boolean;
+}
+
+export class IncidentRoom extends DurableObject<Env> {
+  private session: ConversationSession | null = null;
+  private callSocket: WebSocket | null = null;
+
+  constructor(ctx: DurableObjectState, env: Env) {
+    super(ctx, env);
+    ctx.blockConcurrencyWhile(async () => {
+      this.ctx.storage.sql.exec(`
+        CREATE TABLE IF NOT EXISTS meta (
+          key TEXT PRIMARY KEY,
+          value TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS transcripts (
+          id TEXT PRIMARY KEY,
+          ts INTEGER NOT NULL,
+          role TEXT NOT NULL,
+          text TEXT NOT NULL,
+          interrupted INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS tools (
+          id TEXT PRIMARY KEY,
+          ts INTEGER NOT NULL,
+          name TEXT NOT NULL,
+          args TEXT NOT NULL,
+          latency_ms INTEGER NOT NULL,
+          ok INTEGER NOT NULL,
+          summary TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS guardrails (
+          id TEXT PRIMARY KEY,
+          ts INTEGER NOT NULL,
+          action TEXT NOT NULL,
+          allowed INTEGER NOT NULL,
+          detail TEXT NOT NULL
+        );
+      `);
+    });
+    for (const ws of this.ctx.getWebSockets()) {
+      const attachment = ws.deserializeAttachment() as SocketAttachment | null;
+      if (attachment?.role === "call" || attachment?.role === "sim") {
+        this.callSocket = ws;
+      }
+    }
+  }
+
+  private config(): AppConfig {
+    return loadConfig(this.env);
+  }
+
+  private meta(key: string): string | null {
+    return (
+      this.ctx.storage.sql
+        .exec<{ value: string }>("SELECT value FROM meta WHERE key = ?", key)
+        .toArray()[0]?.value ?? null
+    );
+  }
+
+  private setMeta(key: string, value: string): void {
+    this.ctx.storage.sql.exec(
+      "INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+      key,
+      value,
+    );
+  }
+
+  async initialize(payload: InitPayload): Promise<IncidentSnapshot> {
+    this.setMeta("incidentId", payload.incidentId);
+    this.setMeta("pin", payload.pin);
+    this.setMeta("service", payload.service);
+    this.setMeta("title", payload.title);
+    this.setMeta("status", payload.injectFault ? "investigating" : "idle");
+    this.setMeta("severity", "SEV1");
+    this.setMeta("startedAt", String(Date.now()));
+    this.setMeta("recoveredAt", "");
+    this.setMeta("callActive", "false");
+    this.setMeta("callSid", "");
+    this.setMeta("callerPhone", "");
+    this.setMeta("callStartedAt", "");
+    this.setMeta("escalation", "");
+    this.ctx.storage.sql.exec("DELETE FROM transcripts");
+    this.ctx.storage.sql.exec("DELETE FROM tools");
+    this.ctx.storage.sql.exec("DELETE FROM guardrails");
+    await this.addTranscript("system", payload.injectFault
+      ? `SEV1 opened for ${payload.service}. Fault injected.`
+      : `Incident room ${payload.incidentId} is standing by.`);
+    const snapshot = await this.getSnapshot();
+    this.broadcast({ type: "snapshot", payload: snapshot });
+    return snapshot;
+  }
+
+  async getSnapshot(): Promise<IncidentSnapshot> {
+    const config = this.config();
+    const clusterClient = await createClusterClient(this.env, config);
+    const cluster = await clusterClient.getHealth(config.k8sDeployment);
+    const deploys = await clusterClient.inspectDeploys(config.k8sDeployment);
+    const startedAt = numberOrNull(this.meta("startedAt"));
+    const recoveredAt = numberOrNull(this.meta("recoveredAt"));
+    let status = (this.meta("status") as IncidentStatus | null) ?? "idle";
+    if (cluster.healthy && (status === "investigating" || status === "mitigating")) {
+      status = "recovered";
+      this.setMeta("status", "recovered");
+      if (!recoveredAt) this.setMeta("recoveredAt", String(Date.now()));
+    }
+    const recovered = numberOrNull(this.meta("recoveredAt"));
+    const now = Date.now();
+    return {
+      incidentId: this.meta("incidentId") ?? this.ctx.id.name ?? "unknown",
+      status,
+      severity: "SEV1",
+      service: this.meta("service") ?? config.k8sDeployment,
+      title: this.meta("title") ?? `${config.k8sDeployment} incident`,
+      pin: this.meta("pin") ?? "0000",
+      startedAt,
+      recoveredAt: recovered,
+      mttrMs: startedAt ? (recovered ?? now) - startedAt : null,
+      k8sMode: config.k8sMode,
+      callActive: this.meta("callActive") === "true",
+      callSid: emptyToNull(this.meta("callSid")),
+      callerPhone: emptyToNull(this.meta("callerPhone")),
+      transcripts: this.readTranscripts(),
+      tools: this.readTools(),
+      guardrails: this.readGuardrails(),
+      cluster,
+      deploys,
+      escalation: parseJson<EscalationRecord>(this.meta("escalation")),
+      spokenPreview: this.session?.spokenText ?? "",
+    };
+  }
+
+  async markInvestigating(reason: string): Promise<void> {
+    this.setMeta("status", "investigating");
+    this.setMeta("recoveredAt", "");
+    if (!this.meta("startedAt")) this.setMeta("startedAt", String(Date.now()));
+    await this.addTranscript("system", reason);
+    this.broadcast({ type: "status", payload: await this.getSnapshot() });
+  }
+
+  async markRecovered(reason: string): Promise<void> {
+    this.setMeta("status", "recovered");
+    if (!this.meta("recoveredAt")) this.setMeta("recoveredAt", String(Date.now()));
+    await this.addTranscript("system", reason);
+    await this.persistCallerOutcome("recovered");
+    this.broadcast({ type: "status", payload: await this.getSnapshot() });
+  }
+
+  async closeCall(reason: string): Promise<void> {
+    this.session?.abortInFlight(reason);
+    this.setMeta("callActive", "false");
+    if (this.callSocket) {
+      try {
+        this.callSocket.close(1000, reason);
+      } catch {
+        // Socket may already be closed.
+      }
+      this.callSocket = null;
+    }
+    await this.addTranscript("system", `Call closed: ${reason}`);
+    await this.persistCallerOutcome(reason);
+    this.broadcast({ type: "status", payload: await this.getSnapshot() });
+  }
+
+  async alarm(): Promise<void> {
+    const config = this.config();
+    const callStartedAt = numberOrNull(this.meta("callStartedAt"));
+    if (
+      this.meta("callActive") === "true" &&
+      callDurationExceeded(callStartedAt, Date.now(), config.maxCallDurationSec)
+    ) {
+      await this.closeCall("max call duration reached");
+      return;
+    }
+    if (this.meta("status") === "investigating" || this.meta("status") === "mitigating") {
+      this.broadcast({ type: "cluster", payload: await this.getSnapshot() });
+      await this.ctx.storage.setAlarm(Date.now() + 4000);
+    }
+  }
+
+  async fetch(request: Request): Promise<Response> {
+    const url = new URL(request.url);
+    if (request.headers.get("Upgrade") === "websocket") {
+      return this.acceptSocket(url);
+    }
+    if (url.pathname.endsWith("/snapshot")) {
+      return json(await this.getSnapshot());
+    }
+    return new Response("Not found", { status: 404 });
+  }
+
+  private acceptSocket(url: URL): Response {
+    const pair = new WebSocketPair();
+    const [client, server] = Object.values(pair);
+    const role: SocketAttachment["role"] = url.pathname.includes("/ws/ui/")
+      ? "ui"
+      : url.pathname.includes("/ws/sim/")
+        ? "sim"
+        : "call";
+    this.ctx.acceptWebSocket(server);
+    server.serializeAttachment({ role } satisfies SocketAttachment);
+    if (role !== "ui") {
+      this.callSocket = server;
+    }
+    return new Response(null, { status: 101, webSocket: client });
+  }
+
+  async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
+    const attachment = (ws.deserializeAttachment() as SocketAttachment | null) ?? { role: "ui" };
+    if (attachment.role === "ui") {
+      if (typeof message === "string" && message === "snapshot") {
+        ws.send(JSON.stringify({ type: "snapshot", payload: await this.getSnapshot() } satisfies UiEvent));
+      }
+      return;
+    }
+    const raw = typeof message === "string" ? message : new TextDecoder().decode(message);
+    const session = this.ensureSession(ws);
+    await session.handleRaw(raw);
+  }
+
+  async webSocketClose(ws: WebSocket, code: number, reason: string): Promise<void> {
+    const attachment = ws.deserializeAttachment() as SocketAttachment | null;
+    if (attachment?.role === "call" || attachment?.role === "sim") {
+      this.session?.abortInFlight("socket-close");
+      this.setMeta("callActive", "false");
+      this.callSocket = null;
+      await this.persistCallerOutcome(reason || "socket closed");
+    }
+    if (code >= 1000 && code < 5000 && ![1004, 1005, 1006, 1015].includes(code)) {
+      ws.close(code, reason);
+    } else {
+      ws.close();
+    }
+  }
+
+  async webSocketError(ws: WebSocket): Promise<void> {
+    ws.close(1011, "websocket error");
+  }
+
+  private ensureSession(ws: WebSocket): ConversationSession {
+    if (this.session) return this.session;
+    const config = this.config();
+    const llm = createLlmClient(config);
+    this.session = new ConversationSession(llm, {
+      sendRelay: (payload) => {
+        try {
+          ws.send(JSON.stringify(payload));
+        } catch {
+          // Call socket closed mid-turn.
+        }
+      },
+      onTranscript: async (role, text, extra) => {
+        if (extra?.partial) {
+          this.broadcast({
+            type: "transcript",
+            payload: {
+              id: "partial",
+              ts: Date.now(),
+              role,
+              text,
+              partial: true,
+              interrupted: extra.interrupted,
+            } satisfies TranscriptTurn,
+          });
+          return;
+        }
+        await this.addTranscript(role, text, extra?.interrupted);
+      },
+      onBargeIn: async (heard) => {
+        this.broadcast({ type: "barge_in", payload: { heard, ts: Date.now() } });
+      },
+      onTool: async (event) => {
+        const record: ToolAuditEvent = {
+          id: crypto.randomUUID(),
+          ts: Date.now(),
+          ...event,
+        };
+        this.ctx.storage.sql.exec(
+          "INSERT INTO tools (id, ts, name, args, latency_ms, ok, summary) VALUES (?, ?, ?, ?, ?, ?, ?)",
+          record.id,
+          record.ts,
+          record.name,
+          JSON.stringify(record.args),
+          record.latencyMs,
+          record.ok ? 1 : 0,
+          record.summary,
+        );
+        if (event.name === "rollback_deployment" && event.ok) {
+          this.setMeta("status", "mitigating");
+          const health = await (await createClusterClient(this.env, this.config())).getHealth();
+          if (health.healthy) {
+            this.setMeta("status", "recovered");
+            this.setMeta("recoveredAt", String(Date.now()));
+            await this.persistCallerOutcome("recovered");
+          }
+        }
+        this.broadcast({ type: "tool", payload: record });
+        this.broadcast({ type: "cluster", payload: await this.getSnapshot() });
+      },
+      onSetup: async (message) => {
+        this.setMeta("callActive", "true");
+        this.setMeta("callSid", message.callSid ?? "");
+        this.setMeta("callerPhone", message.from ?? "");
+        this.setMeta("callStartedAt", String(Date.now()));
+        if (this.meta("status") === "idle") this.setMeta("status", "investigating");
+        await this.ctx.storage.setAlarm(Date.now() + config.maxCallDurationSec * 1000);
+        await this.addTranscript(
+          "system",
+          `Call connected from ${message.from ?? "unknown caller"}.`,
+        );
+        if (message.from) {
+          const memory = this.env.CALLER_MEMORY.get(
+            this.env.CALLER_MEMORY.idFromName(message.from),
+          ) as DurableObjectStub<CallerMemory>;
+          const profile = await memory.getProfile(message.from);
+          const context = formatCallerContext(profile);
+          if (context) await this.addTranscript("system", context);
+        }
+        this.broadcast({ type: "status", payload: await this.getSnapshot() });
+      },
+      toolRuntime: () => ({
+        pin: this.meta("pin") ?? "",
+        cluster: {
+          getHealth: async (deployment) =>
+            (await createClusterClient(this.env, this.config())).getHealth(deployment),
+          inspectDeploys: async (deployment) =>
+            (await createClusterClient(this.env, this.config())).inspectDeploys(deployment),
+          readErrorLogs: async (deployment) =>
+            (await createClusterClient(this.env, this.config())).readErrorLogs(deployment),
+          rollback: async (deployment) =>
+            (await createClusterClient(this.env, this.config())).rollback(deployment),
+          scale: async (deployment, replicas) =>
+            (await createClusterClient(this.env, this.config())).scale(deployment, replicas),
+          injectFault: async () =>
+            (await createClusterClient(this.env, this.config())).injectFault(),
+          resetHealthy: async () =>
+            (await createClusterClient(this.env, this.config())).resetHealthy(),
+        },
+        defaultDeployment: this.config().k8sDeployment,
+        callerPhone: emptyToNull(this.meta("callerPhone")),
+        sendPostmortem: async (summary) => this.sendPostmortem(summary),
+        onGuardrail: async (event) => {
+          const record: GuardrailEvent = {
+            id: crypto.randomUUID(),
+            ts: Date.now(),
+            ...event,
+          };
+          this.ctx.storage.sql.exec(
+            "INSERT INTO guardrails (id, ts, action, allowed, detail) VALUES (?, ?, ?, ?, ?)",
+            record.id,
+            record.ts,
+            record.action,
+            record.allowed ? 1 : 0,
+            record.detail,
+          );
+          this.broadcast({ type: "guardrail", payload: record });
+        },
+        onEscalate: async (record) => {
+          this.setMeta("status", "escalated");
+          this.setMeta("escalation", JSON.stringify(record));
+          this.broadcast({ type: "escalation", payload: record });
+        },
+      }),
+      systemPrompt: () =>
+        buildSystemPrompt({
+          incidentId: this.meta("incidentId") ?? "unknown",
+          service: this.meta("service") ?? this.config().k8sDeployment,
+          pinHint: this.meta("pin") ?? "unknown",
+          callerContext: this.readTranscripts()
+            .filter((turn) => turn.role === "system")
+            .map((turn) => turn.text)
+            .join(" "),
+        }),
+    });
+    return this.session;
+  }
+
+  private async sendPostmortem(summary: string): Promise<{ summary: string; skipped?: boolean }> {
+    const config = this.config();
+    const phone = this.meta("callerPhone");
+    if (!phone) {
+      await this.addTranscript("system", "Postmortem SMS skipped: no caller phone on this session.");
+      return { summary: "Postmortem SMS skipped because no caller phone is attached.", skipped: true };
+    }
+    try {
+      const result = await sendSms({ config, to: phone, body: summary });
+      if ("skipped" in result) {
+        await this.addTranscript("system", `Postmortem SMS skipped: ${result.reason}`);
+        return { summary: `Postmortem SMS skipped: ${result.reason}`, skipped: true };
+      }
+      return { summary: `Postmortem SMS sent to the caller. Message id ${result.sid}.` };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "SMS failed";
+      return { summary: `Postmortem SMS failed: ${message}` };
+    }
+  }
+
+  private async persistCallerOutcome(outcome: string): Promise<void> {
+    const phone = this.meta("callerPhone");
+    const incidentId = this.meta("incidentId");
+    if (!phone || !incidentId) return;
+    const memory = this.env.CALLER_MEMORY.get(
+      this.env.CALLER_MEMORY.idFromName(phone),
+    ) as DurableObjectStub<CallerMemory>;
+    const snapshot = await this.getSnapshot();
+    await memory.recordIncident({
+      incidentId,
+      startedAt: snapshot.startedAt ?? Date.now(),
+      endedAt: Date.now(),
+      service: snapshot.service,
+      summary: snapshot.cluster.summary,
+      outcome: snapshot.status === "recovered" ? "recovered" : outcome,
+    });
+  }
+
+  private async addTranscript(
+    role: TranscriptTurn["role"],
+    text: string,
+    interrupted = false,
+  ): Promise<void> {
+    const turn: TranscriptTurn = {
+      id: crypto.randomUUID(),
+      ts: Date.now(),
+      role,
+      text,
+      interrupted,
+    };
+    this.ctx.storage.sql.exec(
+      "INSERT INTO transcripts (id, ts, role, text, interrupted) VALUES (?, ?, ?, ?, ?)",
+      turn.id,
+      turn.ts,
+      turn.role,
+      turn.text,
+      interrupted ? 1 : 0,
+    );
+    this.broadcast({ type: "transcript", payload: turn });
+  }
+
+  private readTranscripts(): TranscriptTurn[] {
+    return this.ctx.storage.sql
+      .exec<{
+        id: string;
+        ts: number;
+        role: TranscriptTurn["role"];
+        text: string;
+        interrupted: number;
+      }>("SELECT id, ts, role, text, interrupted FROM transcripts ORDER BY ts ASC")
+      .toArray()
+      .map((row) => ({
+        id: row.id,
+        ts: row.ts,
+        role: row.role,
+        text: row.text,
+        interrupted: Boolean(row.interrupted),
+      }));
+  }
+
+  private readTools(): ToolAuditEvent[] {
+    return this.ctx.storage.sql
+      .exec<{
+        id: string;
+        ts: number;
+        name: string;
+        args: string;
+        latency_ms: number;
+        ok: number;
+        summary: string;
+      }>("SELECT id, ts, name, args, latency_ms, ok, summary FROM tools ORDER BY ts ASC")
+      .toArray()
+      .map((row) => ({
+        id: row.id,
+        ts: row.ts,
+        name: row.name,
+        args: JSON.parse(row.args) as Record<string, unknown>,
+        latencyMs: row.latency_ms,
+        ok: Boolean(row.ok),
+        summary: row.summary,
+      }));
+  }
+
+  private readGuardrails(): GuardrailEvent[] {
+    return this.ctx.storage.sql
+      .exec<{
+        id: string;
+        ts: number;
+        action: string;
+        allowed: number;
+        detail: string;
+      }>("SELECT id, ts, action, allowed, detail FROM guardrails ORDER BY ts ASC")
+      .toArray()
+      .map((row) => ({
+        id: row.id,
+        ts: row.ts,
+        action: row.action,
+        allowed: Boolean(row.allowed),
+        detail: row.detail,
+      }));
+  }
+
+  private broadcast(event: UiEvent): void {
+    const encoded = JSON.stringify(event);
+    for (const ws of this.ctx.getWebSockets()) {
+      const attachment = ws.deserializeAttachment() as SocketAttachment | null;
+      if (attachment?.role === "ui") {
+        try {
+          ws.send(encoded);
+        } catch {
+          // Ignore closed UI sockets.
+        }
+      }
+    }
+  }
+}
+
+function numberOrNull(value: string | null): number | null {
+  if (!value) return null;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function emptyToNull(value: string | null): string | null {
+  return value ? value : null;
+}
+
+function parseJson<T>(value: string | null): T | null {
+  if (!value) return null;
+  try {
+    return JSON.parse(value) as T;
+  } catch {
+    return null;
+  }
+}
+
