@@ -1,4 +1,5 @@
 import type { AppConfig } from "../config";
+import { resolveFetch, type FetchImpl } from "../fetch";
 
 function basicAuth(config: AppConfig): string {
   return btoa(`${config.twilioAccountSid}:${config.twilioAuthToken}`);
@@ -14,8 +15,10 @@ export async function placeOutboundCall(options: {
   config: AppConfig;
   to: string;
   incidentId: string;
+  fetchImpl?: FetchImpl;
 }): Promise<{ sid: string }> {
   const { config, to, incidentId } = options;
+  const doFetch = resolveFetch(options.fetchImpl);
   if (!twilioConfigured(config)) {
     throw new Error("Twilio credentials are not configured.");
   }
@@ -30,7 +33,7 @@ export async function placeOutboundCall(options: {
     Timeout: "20",
   });
 
-  const response = await fetch(
+  const response = await doFetch(
     `https://api.twilio.com/2010-04-01/Accounts/${config.twilioAccountSid}/Calls.json`,
     {
       method: "POST",
@@ -52,8 +55,10 @@ export async function sendSms(options: {
   config: AppConfig;
   to: string;
   body: string;
+  fetchImpl?: FetchImpl;
 }): Promise<{ sid: string } | { skipped: true; reason: string }> {
   const { config, to, body } = options;
+  const doFetch = resolveFetch(options.fetchImpl);
   if (!config.postmortemSmsEnabled) {
     return { skipped: true, reason: "POSTMORTEM_SMS_ENABLED is false" };
   }
@@ -65,7 +70,7 @@ export async function sendSms(options: {
     From: config.twilioPhoneNumber,
     Body: body.slice(0, 1400),
   });
-  const response = await fetch(
+  const response = await doFetch(
     `https://api.twilio.com/2010-04-01/Accounts/${config.twilioAccountSid}/Messages.json`,
     {
       method: "POST",
@@ -83,10 +88,15 @@ export async function sendSms(options: {
   return { sid: payload.sid };
 }
 
-export async function hangupCall(config: AppConfig, callSid: string): Promise<void> {
+export async function hangupCall(
+  config: AppConfig,
+  callSid: string,
+  fetchImpl?: FetchImpl,
+): Promise<void> {
   if (!twilioConfigured(config) || !callSid) return;
   const body = new URLSearchParams({ Status: "completed" });
-  await fetch(
+  const doFetch = resolveFetch(fetchImpl);
+  await doFetch(
     `https://api.twilio.com/2010-04-01/Accounts/${config.twilioAccountSid}/Calls/${callSid}.json`,
     {
       method: "POST",

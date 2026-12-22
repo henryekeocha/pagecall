@@ -1,11 +1,12 @@
 import type { AppConfig } from "../config";
 import { resolveLlmProvider } from "../config";
+import type { FetchImpl } from "../fetch";
 import { AnthropicClient } from "./anthropic";
 import { DemoSreClient } from "./demo";
 import { OpenAiClient } from "./openai";
 import type { LlmClient } from "./types";
 
-export function createLlmClient(config: AppConfig, fetchImpl?: typeof fetch): LlmClient {
+export function createLlmClient(config: AppConfig, fetchImpl?: FetchImpl): LlmClient {
   const provider = resolveLlmProvider(config);
   if (provider === "openai") {
     if (!config.openaiApiKey) {

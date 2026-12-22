@@ -92,7 +92,7 @@ npm test
 npm run build
 ```
 
-The Vitest suite covers ConversationRelay parsing and barge-in abort, PIN guardrails, Kubernetes client request/rollback behavior with mocked `fetch`, caller memory across callbacks, rate limits, call-duration caps, and Twilio signature validation.
+The Vitest suite covers ConversationRelay parsing and barge-in abort, PIN guardrails, Kubernetes client request/rollback behavior with mocked `fetch`, detached `fetch` invocation for Workers, Anthropic defaults (`claude-haiku-5-5` without `temperature`), caller memory across callbacks, rate limits, call-duration caps, and Twilio signature validation.
 
 ## Twilio ConversationRelay setup
 

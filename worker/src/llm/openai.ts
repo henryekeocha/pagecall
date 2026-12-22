@@ -1,3 +1,4 @@
+import { resolveFetch, unboundFetch, type FetchImpl } from "../fetch";
 import type { ChatMessage, LlmToolCall } from "../types";
 import { openaiTools } from "../tools/definitions";
 import { iterateSse } from "./sse";
@@ -16,15 +17,19 @@ interface OpenAiToolDelta {
 
 export class OpenAiClient implements LlmClient {
   readonly provider = "openai" as const;
+  private readonly fetchImpl: FetchImpl;
 
   constructor(
     private readonly apiKey: string,
     private readonly model: string,
-    private readonly fetchImpl: typeof fetch = fetch,
-  ) {}
+    fetchImpl: FetchImpl = unboundFetch,
+  ) {
+    this.fetchImpl = resolveFetch(fetchImpl);
+  }
 
   async *stream(request: LlmStreamRequest): AsyncIterable<LlmStreamEvent> {
-    const response = await this.fetchImpl("https://api.openai.com/v1/chat/completions", {
+    const doFetch = this.fetchImpl;
+    const response = await doFetch("https://api.openai.com/v1/chat/completions", {
       method: "POST",
       headers: {
         Authorization: `Bearer ${this.apiKey}`,

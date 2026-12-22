@@ -1,3 +1,4 @@
+import { resolveFetch, unboundFetch, type FetchImpl } from "../fetch";
 import type { ChatMessage, LlmToolCall } from "../types";
 import { anthropicTools } from "../tools/definitions";
 import { iterateSseEvents } from "./sse";
@@ -8,18 +9,24 @@ import {
   type LlmStreamRequest,
 } from "./types";
 
+export const DEFAULT_ANTHROPIC_MODEL = "claude-haiku-5-5";
+
 export class AnthropicClient implements LlmClient {
   readonly provider = "anthropic" as const;
+  private readonly fetchImpl: FetchImpl;
 
   constructor(
     private readonly apiKey: string,
     private readonly model: string,
-    private readonly fetchImpl: typeof fetch = fetch,
-  ) {}
+    fetchImpl: FetchImpl = unboundFetch,
+  ) {
+    this.fetchImpl = resolveFetch(fetchImpl);
+  }
 
   async *stream(request: LlmStreamRequest): AsyncIterable<LlmStreamEvent> {
     const { system, messages } = toAnthropicMessages(request.messages);
-    const response = await this.fetchImpl("https://api.anthropic.com/v1/messages", {
+    const doFetch = this.fetchImpl;
+    const response = await doFetch("https://api.anthropic.com/v1/messages", {
       method: "POST",
       headers: {
         "x-api-key": this.apiKey,
@@ -27,9 +34,8 @@ export class AnthropicClient implements LlmClient {
         "Content-Type": "application/json",
       },
       body: JSON.stringify({
-        model: this.model || "claude-3-5-haiku-latest",
+        model: this.model || DEFAULT_ANTHROPIC_MODEL,
         max_tokens: 700,
-        temperature: 0.3,
         stream: true,
         system,
         tools: anthropicTools(),

@@ -1,4 +1,5 @@
 import type { AppConfig } from "../config";
+import { resolveFetch, type FetchImpl } from "../fetch";
 import type { ClusterHealth, DeployHistory, DeployRevision } from "../types";
 import {
   containerImage,
@@ -35,12 +36,12 @@ export class K8sClient implements ClusterClient {
       token: string;
       namespace: string;
       deployment: string;
-      fetchImpl?: typeof fetch;
+      fetchImpl?: FetchImpl;
     },
   ) {}
 
-  private get fetchImpl(): typeof fetch {
-    return this.options.fetchImpl ?? fetch;
+  private get fetchImpl(): FetchImpl {
+    return resolveFetch(this.options.fetchImpl);
   }
 
   private url(path: string): string {
@@ -51,7 +52,8 @@ export class K8sClient implements ClusterClient {
     const headers = new Headers(init.headers);
     headers.set("Authorization", `Bearer ${this.options.token}`);
     if (!headers.has("Accept")) headers.set("Accept", "application/json");
-    const response = await this.fetchImpl(this.url(path), { ...init, headers });
+    const doFetch = this.fetchImpl;
+    const response = await doFetch(this.url(path), { ...init, headers });
     if (!response.ok) {
       const text = await response.text();
       throw new K8sApiError(
@@ -337,7 +339,7 @@ export class K8sClient implements ClusterClient {
   }
 }
 
-export function createLiveClient(config: AppConfig, fetchImpl?: typeof fetch): K8sClient {
+export function createLiveClient(config: AppConfig, fetchImpl?: FetchImpl): K8sClient {
   if (!config.k8sApiUrl || !config.k8sBearerToken) {
     throw new Error("Live Kubernetes mode requires K8S_API_URL and K8S_BEARER_TOKEN.");
   }
