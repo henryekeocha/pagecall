@@ -1,0 +1,18 @@
+# Copy to terraform.tfvars. Do not commit terraform.tfvars.
+# Provider credentials stay in the environment:
+#   DigitalOcean: export DIGITALOCEAN_TOKEN=...
+#   AWS:          export AWS_ACCESS_KEY_ID=... AWS_SECRET_ACCESS_KEY=...
+
+cloud_provider     = "digitalocean"
+name               = "pagecall-k3s"
+ssh_public_key     = "ssh-ed25519 AAAA... henry@laptop"
+ssh_allowed_cidr   = "203.0.113.10/32"
+api_hostname       = "k8s.pagecall.example"
+letsencrypt_email  = "henry@example.com"
+digitalocean_region = "nyc3"
+digitalocean_size   = "s-1vcpu-2gb"
+
+# Optional AWS alternative:
+# cloud_provider    = "aws"
+# aws_region        = "us-east-1"
+# aws_instance_type = "t3.small"

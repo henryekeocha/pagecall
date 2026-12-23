@@ -1,5 +1,5 @@
 import type { LlmClient } from "../llm/types";
-import { sanitizeForSpeech } from "../llm/prompt";
+import { sanitizeForSpeech, sanitizeSpeechDelta } from "../llm/prompt";
 import type { ChatMessage, LlmToolCall } from "../types";
 import { auditArgs, executeTool, type ToolResult, type ToolRuntime } from "../tools/execute";
 import { parseRelayMessage, textToken, type RelayInbound } from "./protocol";
@@ -145,7 +145,8 @@ export class ConversationSession {
           if (signal.aborted) return;
           if (event.type === "token") {
             assistantText += event.token;
-            const spoken = sanitizeForSpeech(event.token) || event.token;
+            const spoken = sanitizeSpeechDelta(event.token);
+            if (!spoken) continue;
             this.spoken += spoken;
             this.hooks.sendRelay(textToken(spoken, false));
             await this.hooks.onTranscript("agent", this.spoken, { partial: true });

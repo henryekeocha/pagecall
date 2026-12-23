@@ -6,6 +6,8 @@ The War Room UI streams transcripts, barge-in events, tool latency, cluster heal
 
 ## Architecture
 
+![pagecall architecture: phone, Twilio ConversationRelay, Cloudflare Worker, Durable Objects, Anthropic Claude, live k3s cluster, War Room, and SMS postmortem](docs/architecture.png)
+
 ```mermaid
 flowchart LR
   Caller((On-call engineer)) -->|PSTN| Twilio[Twilio Voice]
@@ -19,6 +21,7 @@ flowchart LR
   Worker --> Control[ControlPlane DO]
   Worker --> Memory[CallerMemory DO]
   Control --> Sandbox[Sandbox cluster state]
+  Tools -->|K8S_MODE=live| K3s[Live k3s cluster]
 ```
 
 Each incident is a Durable Object. Voice sockets, War Room subscribers, transcripts, the confirmation PIN, and the MTTR clock share that object so barge-in and UI updates stay on the same low-latency path.
@@ -31,6 +34,8 @@ When `K8S_API_URL` is unset, or `K8S_MODE=sandbox`, the same tool surface runs a
 worker/          Cloudflare Worker, Durable Objects, ConversationRelay, tools, K8s client
 web/             React 19 + Vite War Room
 k8s/             Namespace, least-privilege RBAC, healthy and broken checkout-api manifests
+infra/           OpenTofu module for a single-node live k3s VM
+docs/            Architecture diagram
 scripts/         kind/k3s setup and fault injection
 ```
 
@@ -92,7 +97,7 @@ npm test
 npm run build
 ```
 
-The Vitest suite covers ConversationRelay parsing and barge-in abort, PIN guardrails, Kubernetes client request/rollback behavior with mocked `fetch`, detached `fetch` invocation for Workers, Anthropic defaults (`claude-haiku-5-5` without `temperature`), caller memory across callbacks, rate limits, call-duration caps, and Twilio signature validation.
+The Vitest suite covers ConversationRelay parsing and barge-in abort, streamed speech whitespace, PIN guardrails, Kubernetes client request/rollback behavior with mocked `fetch`, detached `fetch` invocation for Workers, Anthropic defaults (`claude-haiku-5-5` without `temperature`), caller memory across callbacks, rate limits, call-duration caps, and Twilio signature validation.
 
 ## Twilio ConversationRelay setup
 
@@ -144,11 +149,15 @@ The Worker serves the War Room from `web/dist` and owns `/api`, `/twilio`, and `
 
 ## Real Kubernetes quickstart
 
+Local kind or an existing kubeconfig:
+
 ```bash
 chmod +x scripts/*.sh
 ./scripts/setup-kind.sh
 ./scripts/fault-inject.sh
 ```
+
+A single-node k3s VM can be prepared with the OpenTofu module in [`infra/`](infra/README.md). DigitalOcean is the default provider; AWS EC2 is optional. Do not apply until you are ready to create a billable VM. Supply the provider token through the environment (`DIGITALOCEAN_TOKEN`, or AWS access keys). Keep SSH keys, `terraform.tfvars`, and the ServiceAccount token out of git.
 
 `setup-kind.sh` creates a `kind` cluster when `kind` is installed, otherwise it uses the current kubectl context. It applies:
 
@@ -167,7 +176,9 @@ K8S_BEARER_TOKEN=...
 K8S_NAMESPACE=incident-demo
 ```
 
-The Kubernetes API must be reachable from Cloudflare. A local kind API needs a TLS tunnel with a certificate the Worker can trust.
+Store `K8S_BEARER_TOKEN` with `npx wrangler secret put K8S_BEARER_TOKEN`. Leave `K8S_MODE=sandbox` until the live API is reachable.
+
+The Kubernetes API must be reachable from Cloudflare over HTTPS with a certificate the Worker can trust. The OpenTofu module publishes that endpoint on `api_hostname`. A local kind API needs a TLS tunnel.
 
 Live rollback patches the Deployment pod template to the previous ReplicaSet revision and strips `pod-template-hash`. Scale uses the `deployments/scale` subresource.
 

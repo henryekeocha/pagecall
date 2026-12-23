@@ -1,0 +1,25 @@
+#cloud-config
+package_update: true
+write_files:
+  - path: /opt/pagecall/k8s/namespace.yaml
+    permissions: "0644"
+    content: |
+      ${indent(6, manifests["namespace.yaml"])}
+  - path: /opt/pagecall/k8s/rbac.yaml
+    permissions: "0644"
+    content: |
+      ${indent(6, manifests["rbac.yaml"])}
+  - path: /opt/pagecall/k8s/checkout-api-v1.yaml
+    permissions: "0644"
+    content: |
+      ${indent(6, manifests["checkout-api-v1.yaml"])}
+  - path: /opt/pagecall/k8s/checkout-api-v2-broken.yaml
+    permissions: "0644"
+    content: |
+      ${indent(6, manifests["checkout-api-v2-broken.yaml"])}
+  - path: /opt/pagecall/bootstrap.sh
+    permissions: "0755"
+    content: |
+      ${indent(6, bootstrap_script)}
+runcmd:
+  - [bash, /opt/pagecall/bootstrap.sh]

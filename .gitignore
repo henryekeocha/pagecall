@@ -37,3 +37,15 @@ Thumbs.db
 kubeconfig
 *.kubeconfig
 .kind/
+
+# OpenTofu / Terraform local state and provider caches
+**/.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+!*.tfvars.example
+crash.log
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
