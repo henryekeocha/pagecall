@@ -122,11 +122,17 @@ describe("Kubernetes API client", () => {
       }
       if (url.endsWith("/replicasets")) return jsonResponse(replicaSets);
       if (url.endsWith("/deployments/checkout-api") && init?.method === "PATCH") {
-        const body = JSON.parse(String(init.body)) as {
-          spec: { template: { spec: { containers: Array<{ image: string }> }; metadata: { labels: Record<string, string> } } };
-        };
-        expect(body.spec.template.spec.containers[0]?.image).toBe("checkout-api:v1.4.2");
-        expect(body.spec.template.metadata.labels["pod-template-hash"]).toBeUndefined();
+        const body = JSON.parse(String(init.body)) as Array<{
+          op: string;
+          path: string;
+          value: { spec: { containers: Array<{ image: string; command?: string[] }> }; metadata: { labels: Record<string, string> } };
+        }>;
+        expect(new Headers(init.headers).get("Content-Type")).toBe("application/json-patch+json");
+        const replacement = body.find((operation) => operation.path === "/spec/template");
+        expect(replacement?.op).toBe("replace");
+        expect(replacement?.value.spec.containers[0]?.image).toBe("checkout-api:v1.4.2");
+        expect(replacement?.value.spec.containers[0]?.command).toBeUndefined();
+        expect(replacement?.value.metadata.labels["pod-template-hash"]).toBeUndefined();
         return jsonResponse({ ok: true });
       }
       return jsonResponse({ message: url }, 404);
@@ -163,5 +169,22 @@ describe("Kubernetes API client", () => {
     });
     const result = await client.scale("checkout-api", 5);
     expect(result.replicas).toBe(5);
+  });
+  it("reads plain-text pod logs with an accepted content negotiation header", async () => {
+    const fetchImpl = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      expect(new Headers(init?.headers).get("Accept")).toBe("*/*");
+      return new Response("FATAL: missing CHECKOUT_DB_DSN", {
+        status: 200,
+        headers: { "Content-Type": "text/plain" },
+      });
+    });
+    const client = new K8sClient({
+      apiUrl: "https://k8s.example",
+      token: "token",
+      namespace: "incident-demo",
+      deployment: "checkout-api",
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+    });
+    await expect(client.readPodLog("checkout-api-v2-abc")).resolves.toContain("CHECKOUT_DB_DSN");
   });
 });
