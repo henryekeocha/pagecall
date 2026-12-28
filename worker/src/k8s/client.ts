@@ -108,7 +108,7 @@ export class K8sClient implements ClusterClient {
   async readPodLog(podName: string, tailLines = 40): Promise<string> {
     return this.request<string>(
       `/api/v1/namespaces/${this.ns()}/pods/${podName}/log?tailLines=${tailLines}&timestamps=false`,
-      { headers: { Accept: "text/plain" } },
+      { headers: { Accept: "*/*" } },
     );
   }
 
@@ -231,12 +231,27 @@ export class K8sClient implements ClusterClient {
     }
     const fromRevision = replicaRevision(dep.metadata);
     const patch = this.buildRollbackPatch(previous, fromRevision);
+    const replacement = patch as {
+      metadata: { annotations: Record<string, string> };
+      spec: { template: unknown };
+    };
+    const annotations = replacement.metadata.annotations;
+    const operations = [
+      { op: "replace", path: "/spec/template", value: replacement.spec.template },
+      dep.metadata?.annotations
+        ? {
+            op: "add",
+            path: "/metadata/annotations/kubernetes.io~1change-cause",
+            value: annotations["kubernetes.io/change-cause"],
+          }
+        : { op: "add", path: "/metadata/annotations", value: annotations },
+    ];
     await this.request(
       `/apis/apps/v1/namespaces/${this.ns()}/deployments/${name}`,
       {
         method: "PATCH",
-        headers: { "Content-Type": "application/strategic-merge-patch+json" },
-        body: JSON.stringify(patch),
+        headers: { "Content-Type": "application/json-patch+json" },
+        body: JSON.stringify(operations),
       },
     );
     const revision = replicaRevision(previous.metadata);
@@ -320,6 +335,8 @@ export class K8sClient implements ClusterClient {
               {
                 name,
                 image: "public.ecr.aws/nginx/nginx:1.27-alpine",
+                command: null,
+                args: null,
                 ports: [{ containerPort: 80 }],
                 readinessProbe: {
                   httpGet: { path: "/", port: 80 },

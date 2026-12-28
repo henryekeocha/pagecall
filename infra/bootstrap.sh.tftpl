@@ -22,7 +22,7 @@ if [[ -n "$${PUBLIC_IP}" ]]; then
   TLS_SAN_ARGS="$${TLS_SAN_ARGS} --tls-san $${PUBLIC_IP}"
 fi
 
-curl -sfL https://get.k3s.io | INSTALL_K3S_EXEC="$${TLS_SAN_ARGS} --write-kubeconfig-mode 644" sh -
+curl -sfL https://get.k3s.io | INSTALL_K3S_EXEC="$${TLS_SAN_ARGS} --write-kubeconfig-mode 644 --disable traefik --disable servicelb" sh -
 
 for _ in $(seq 1 60); do
   if k3s kubectl get nodes >/dev/null 2>&1; then
