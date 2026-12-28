@@ -12,13 +12,23 @@ export function createLlmClient(config: AppConfig, fetchImpl?: FetchImpl): LlmCl
     if (!config.openaiApiKey) {
       throw new Error("LLM_PROVIDER is openai but OPENAI_API_KEY is missing.");
     }
-    return new OpenAiClient(config.openaiApiKey, config.llmModel, fetchImpl);
+    return new OpenAiClient(
+      config.openaiApiKey,
+      config.llmModel,
+      fetchImpl,
+      config.postmortemSmsEnabled,
+    );
   }
   if (provider === "anthropic") {
     if (!config.anthropicApiKey) {
       throw new Error("LLM_PROVIDER is anthropic but ANTHROPIC_API_KEY is missing.");
     }
-    return new AnthropicClient(config.anthropicApiKey, config.llmModel, fetchImpl);
+    return new AnthropicClient(
+      config.anthropicApiKey,
+      config.llmModel,
+      fetchImpl,
+      config.postmortemSmsEnabled,
+    );
   }
   return new DemoSreClient();
 }

@@ -1,12 +1,16 @@
 import type { LlmClient } from "../llm/types";
-import { sanitizeForSpeech, sanitizeSpeechDelta } from "../llm/prompt";
+import { redactInternalConfig, sanitizeForSpeech, sanitizeSpeechDelta } from "../llm/prompt";
 import type { ChatMessage, LlmToolCall } from "../types";
 import { auditArgs, executeTool, type ToolResult, type ToolRuntime } from "../tools/execute";
 import { parseRelayMessage, textToken, type RelayInbound } from "./protocol";
 
 export interface SessionHooks {
   sendRelay: (payload: unknown) => void;
-  onTranscript: (role: "caller" | "agent" | "system", text: string, extra?: { interrupted?: boolean; partial?: boolean }) => Promise<void> | void;
+  onTranscript: (
+    role: "caller" | "agent" | "system",
+    text: string,
+    extra?: { interrupted?: boolean; partial?: boolean; clearPartial?: boolean },
+  ) => Promise<void> | void;
   onBargeIn: (heard: string) => Promise<void> | void;
   onTool: (event: {
     name: string;
@@ -133,6 +137,7 @@ export class ConversationSession {
     this.spoken = "";
     let assistantText = "";
     let pendingTools: LlmToolCall[] = [];
+    let settled = false;
 
     try {
       for (let hop = 0; hop < 6; hop += 1) {
@@ -171,18 +176,19 @@ export class ConversationSession {
               call.arguments ?? {},
               this.hooks.toolRuntime(),
             );
+            const summary = redactInternalConfig(result.summary);
             await this.hooks.onTool({
               name: call.name,
               args: auditArgs(call.arguments ?? {}),
               latencyMs: Date.now() - started,
               ok: result.ok,
-              summary: result.summary,
+              summary,
             });
             this.messages.push({
               role: "tool",
               name: call.name,
               toolCallId: call.id,
-              content: result.summary,
+              content: summary,
             });
           }
           continue;
@@ -193,15 +199,23 @@ export class ConversationSession {
         this.heard = finalText;
         this.messages.push({ role: "assistant", content: finalText });
         await this.hooks.onTranscript("agent", finalText);
+        settled = true;
         return;
       }
-      this.hooks.sendRelay(textToken("I need a moment. Please repeat the last request.", true));
+      const fallback = "I need a moment. Please repeat the last request.";
+      this.hooks.sendRelay(textToken(fallback, true));
+      await this.hooks.onTranscript("agent", fallback);
+      settled = true;
     } catch (error) {
       if (signal.aborted) return;
       const message = error instanceof Error ? error.message : "The commander hit an internal error.";
       this.hooks.sendRelay(textToken("I hit a temporary fault. Please repeat that.", true));
       await this.hooks.onTranscript("system", message);
+      settled = true;
     } finally {
+      if (!settled) {
+        await this.hooks.onTranscript("agent", "", { clearPartial: true });
+      }
       if (this.abort?.signal === signal) this.abort = null;
       this.turnActive = false;
     }

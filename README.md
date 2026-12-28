@@ -192,7 +192,7 @@ Live rollback patches the Deployment pod template to the previous ReplicaSet rev
 | `rollback_deployment` | yes, PIN | Restore the previous ReplicaSet template |
 | `scale_deployment` | yes, PIN | Change replica count |
 | `escalate_to_human` | no | War Room alert and handoff metadata |
-| `send_postmortem_sms` | no | Twilio SMS when enabled; otherwise audit-only no-op |
+| `send_postmortem_sms` | no | Logs the summary in the War Room; also sends Twilio SMS when enabled |
 
 Caller memory is keyed by phone number. A callback about `checkout-api` loads the previous incident summary before the commander speaks.
 
@@ -212,7 +212,7 @@ See [`.env.example`](.env.example) and [`worker/.dev.vars.example`](worker/.dev.
 | `MAX_CALL_DURATION_SEC` | Abuse and runaway-call cap |
 | `ALLOWED_PHONE_NUMBERS` | Optional outbound allowlist |
 | `RATE_LIMIT_TRIGGER_PER_HOUR` / `RATE_LIMIT_CALLS_PER_HOUR` | Abuse caps |
-| `POSTMORTEM_SMS_ENABLED` | Send a short SMS after recovery |
+| `POSTMORTEM_SMS_ENABLED` | Send a short SMS after recovery; when false, the War Room still stores the summary |
 | `TRIGGER_API_KEY` | Protect trigger/inject/reset endpoints |
 
 ## License

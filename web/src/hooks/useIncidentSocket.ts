@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { fetchCurrent, uiSocketUrl } from "../lib/api";
+import { applyTranscriptEvent, reconcilePartial } from "../lib/transcript";
 import type { IncidentSnapshot, TranscriptTurn, UiEvent } from "../types";
 
 export function useIncidentSocket() {
@@ -8,6 +9,21 @@ export function useIncidentSocket() {
   const [error, setError] = useState<string | null>(null);
   const [partial, setPartial] = useState<TranscriptTurn | null>(null);
   const socketRef = useRef<WebSocket | null>(null);
+  const snapshotRef = useRef<IncidentSnapshot | null>(null);
+  const partialRef = useRef<TranscriptTurn | null>(null);
+
+  function commitSnapshot(next: IncidentSnapshot) {
+    snapshotRef.current = next;
+    setSnapshot(next);
+    const reconciled = reconcilePartial(next, partialRef.current);
+    partialRef.current = reconciled;
+    setPartial(reconciled);
+  }
+
+  function commitPartial(next: TranscriptTurn | null) {
+    partialRef.current = next;
+    setPartial(next);
+  }
 
   useEffect(() => {
     let cancelled = false;
@@ -17,7 +33,7 @@ export function useIncidentSocket() {
       try {
         const current = await fetchCurrent();
         if (cancelled) return;
-        setSnapshot(current);
+        commitSnapshot(current);
         setError(null);
         connect(current.incidentId);
       } catch (err) {
@@ -43,25 +59,23 @@ export function useIncidentSocket() {
       socket.onmessage = (event) => {
         const message = JSON.parse(String(event.data)) as UiEvent;
         if (message.type === "snapshot" || message.type === "cluster" || message.type === "status") {
-          setSnapshot(message.payload as IncidentSnapshot);
-          setPartial(null);
+          commitSnapshot(message.payload as IncidentSnapshot);
           return;
         }
         if (message.type === "transcript") {
           const turn = message.payload as TranscriptTurn;
-          if (turn.partial) {
-            setPartial(turn);
-            return;
-          }
-          setPartial(null);
-          setSnapshot((prev) =>
-            prev
-              ? { ...prev, transcripts: [...prev.transcripts.filter((item) => item.id !== turn.id), turn] }
-              : prev,
-          );
+          const next = applyTranscriptEvent(snapshotRef.current, turn);
+          snapshotRef.current = next.snapshot;
+          setSnapshot(next.snapshot);
+          commitPartial(next.partial);
+          return;
         }
         if (message.type === "tool" || message.type === "guardrail" || message.type === "barge_in") {
-          void fetchCurrent().then(setSnapshot).catch(() => undefined);
+          void fetchCurrent()
+            .then((current) => {
+              if (!cancelled) commitSnapshot(current);
+            })
+            .catch(() => undefined);
         }
       };
     }
@@ -70,7 +84,7 @@ export function useIncidentSocket() {
     const poll = window.setInterval(() => {
       void fetchCurrent()
         .then((current) => {
-          setSnapshot(current);
+          commitSnapshot(current);
           const activeId = current.incidentId;
           const socket = socketRef.current;
           const socketUrl = socket?.url ?? "";
@@ -92,5 +106,16 @@ export function useIncidentSocket() {
     };
   }, []);
 
-  return { snapshot, setSnapshot, connected, error, partial };
+  function setSnapshotSafe(
+    next: IncidentSnapshot | null | ((prev: IncidentSnapshot | null) => IncidentSnapshot | null),
+  ) {
+    const resolved = typeof next === "function" ? next(snapshotRef.current) : next;
+    snapshotRef.current = resolved;
+    setSnapshot(resolved);
+    const reconciled = reconcilePartial(resolved, partialRef.current);
+    partialRef.current = reconciled;
+    setPartial(reconciled);
+  }
+
+  return { snapshot, setSnapshot: setSnapshotSafe, connected, error, partial };
 }

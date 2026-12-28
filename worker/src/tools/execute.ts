@@ -1,4 +1,5 @@
 import type { ClusterClient } from "../k8s/types";
+import { redactInternalConfig } from "../llm/prompt";
 import type { EscalationRecord, GuardrailEvent } from "../types";
 import { isMutatingTool } from "./definitions";
 import { redactPin, verifyPin } from "./pin";
@@ -77,7 +78,9 @@ export async function executeTool(
         return { ok: true, summary: result.summary, data: result };
       }
       case "escalate_to_human": {
-        const reason = asString(args.reason, "Caller requested a human incident commander.");
+        const reason = redactInternalConfig(
+          asString(args.reason, "Caller requested a human incident commander."),
+        );
         const record: EscalationRecord = {
           ts: Date.now(),
           reason,
@@ -95,9 +98,8 @@ export async function executeTool(
         };
       }
       case "send_postmortem_sms": {
-        const summary = asString(
-          args.summary,
-          "Incident update: checkout-api investigation is complete.",
+        const summary = redactInternalConfig(
+          asString(args.summary, "Incident update: checkout-api investigation is complete."),
         );
         const result = await runtime.sendPostmortem(summary);
         return { ok: true, summary: result.summary, data: result };
