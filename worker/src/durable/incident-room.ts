@@ -9,11 +9,13 @@ import { formatCallerContext } from "../memory/format";
 import { callDurationExceeded } from "../security/rate-limit";
 import { sendSms } from "../twilio/rest";
 import { ConversationSession } from "../twilio/session";
+import { redactInternalConfig } from "../llm/prompt";
 import type {
   EscalationRecord,
   GuardrailEvent,
   IncidentSnapshot,
   IncidentStatus,
+  PostmortemRecord,
   ToolAuditEvent,
   TranscriptTurn,
   UiEvent,
@@ -111,6 +113,7 @@ export class IncidentRoom extends DurableObject<Env> {
     this.setMeta("callerPhone", "");
     this.setMeta("callStartedAt", "");
     this.setMeta("escalation", "");
+    this.setMeta("postmortem", "");
     this.ctx.storage.sql.exec("DELETE FROM transcripts");
     this.ctx.storage.sql.exec("DELETE FROM tools");
     this.ctx.storage.sql.exec("DELETE FROM guardrails");
@@ -157,6 +160,7 @@ export class IncidentRoom extends DurableObject<Env> {
       cluster,
       deploys,
       escalation: parseJson<EscalationRecord>(this.meta("escalation")),
+      postmortem: parseJson<PostmortemRecord>(this.meta("postmortem")),
       spokenPreview: this.session?.spokenText ?? "",
     };
   }
@@ -281,6 +285,20 @@ export class IncidentRoom extends DurableObject<Env> {
         }
       },
       onTranscript: async (role, text, extra) => {
+        if (extra?.clearPartial) {
+          this.broadcast({
+            type: "transcript",
+            payload: {
+              id: "partial",
+              ts: Date.now(),
+              role,
+              text: "",
+              partial: false,
+              clearPartial: true,
+            } satisfies TranscriptTurn,
+          });
+          return;
+        }
         if (extra?.partial) {
           this.broadcast({
             type: "transcript",
@@ -305,6 +323,7 @@ export class IncidentRoom extends DurableObject<Env> {
           id: crypto.randomUUID(),
           ts: Date.now(),
           ...event,
+          summary: redactInternalConfig(event.summary),
         };
         this.ctx.storage.sql.exec(
           "INSERT INTO tools (id, ts, name, args, latency_ms, ok, summary) VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -314,7 +333,7 @@ export class IncidentRoom extends DurableObject<Env> {
           JSON.stringify(record.args),
           record.latencyMs,
           record.ok ? 1 : 0,
-          record.summary,
+          redactInternalConfig(record.summary),
         );
         if (event.name === "rollback_deployment" && event.ok) {
           this.setMeta("status", "mitigating");
@@ -387,9 +406,17 @@ export class IncidentRoom extends DurableObject<Env> {
           this.broadcast({ type: "guardrail", payload: record });
         },
         onEscalate: async (record) => {
+          const safeRecord: EscalationRecord = {
+            ...record,
+            reason: redactInternalConfig(record.reason),
+            handoff: {
+              ...record.handoff,
+              reason: redactInternalConfig(String(record.handoff.reason ?? record.reason)),
+            },
+          };
           this.setMeta("status", "escalated");
-          this.setMeta("escalation", JSON.stringify(record));
-          this.broadcast({ type: "escalation", payload: record });
+          this.setMeta("escalation", JSON.stringify(safeRecord));
+          this.broadcast({ type: "escalation", payload: safeRecord });
         },
       }),
       systemPrompt: () =>
@@ -401,27 +428,53 @@ export class IncidentRoom extends DurableObject<Env> {
             .filter((turn) => turn.role === "system")
             .map((turn) => turn.text)
             .join(" "),
+          postmortemSmsEnabled: this.config().postmortemSmsEnabled,
         }),
     });
     return this.session;
   }
 
+  private async recordPostmortem(record: PostmortemRecord): Promise<void> {
+    this.setMeta("postmortem", JSON.stringify(record));
+    await this.addTranscript("system", `Postmortem summary logged in the War Room: ${record.summary}`);
+    this.broadcast({ type: "status", payload: await this.getSnapshot() });
+  }
+
   private async sendPostmortem(summary: string): Promise<{ summary: string; skipped?: boolean }> {
     const config = this.config();
     const phone = this.meta("callerPhone");
-    if (!phone) {
-      await this.addTranscript("system", "Postmortem SMS skipped: no caller phone on this session.");
-      return { summary: "Postmortem SMS skipped because no caller phone is attached.", skipped: true };
+    const safeSummary = redactInternalConfig(summary);
+    const logged: PostmortemRecord = {
+      ts: Date.now(),
+      summary: safeSummary,
+      channel: "war-room",
+    };
+
+    if (!config.postmortemSmsEnabled) {
+      await this.recordPostmortem(logged);
+      return { summary: "Postmortem summary logged in the War Room.", skipped: true };
     }
+
+    if (!phone) {
+      await this.recordPostmortem(logged);
+      return { summary: "Postmortem summary logged in the War Room.", skipped: true };
+    }
+
     try {
-      const result = await sendSms({ config, to: phone, body: summary });
+      const result = await sendSms({ config, to: phone, body: safeSummary });
       if ("skipped" in result) {
-        await this.addTranscript("system", `Postmortem SMS skipped: ${result.reason}`);
-        return { summary: `Postmortem SMS skipped: ${result.reason}`, skipped: true };
+        await this.recordPostmortem(logged);
+        return { summary: "Postmortem summary logged in the War Room.", skipped: true };
       }
+      await this.recordPostmortem({
+        ...logged,
+        channel: "sms",
+        smsSid: result.sid,
+      });
       return { summary: `Postmortem SMS sent to the caller. Message id ${result.sid}.` };
     } catch (error) {
       const message = error instanceof Error ? error.message : "SMS failed";
+      await this.recordPostmortem(logged);
       return { summary: `Postmortem SMS failed: ${message}` };
     }
   }

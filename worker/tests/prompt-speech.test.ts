@@ -1,0 +1,75 @@
+import { describe, expect, it } from "vitest";
+import {
+  buildSystemPrompt,
+  redactInternalConfig,
+  sanitizeForSpeech,
+  sanitizeSpeechDelta,
+  speakUpperSnakeIdentifiers,
+} from "../src/llm/prompt";
+import { anthropicTools, openaiTools, toolDefinitions } from "../src/tools/definitions";
+
+describe("speech sanitizer and postmortem prompt", () => {
+  it("speaks UPPER_SNAKE_CASE identifiers as separate words", () => {
+    expect(speakUpperSnakeIdentifiers("CHECKOUT_DB_DSN")).toBe("checkout DB DSN");
+    expect(sanitizeForSpeech("missing CHECKOUT_DB_DSN on boot")).toBe(
+      "missing checkout DB DSN on boot",
+    );
+    expect(sanitizeForSpeech("missing CHECKOUT_DB_DSN")).not.toContain("CHECKOUTDBDSN");
+    expect(sanitizeSpeechDelta("CHECKOUT_DB_DSN ")).toBe("checkout DB DSN ");
+    expect(sanitizeSpeechDelta("_")).toBe(" ");
+  });
+
+  it("keeps streamed whitespace while preserving identifier spacing", () => {
+    expect(sanitizeSpeechDelta(" 3.")).toBe(" 3.");
+    expect(sanitizeSpeechDelta("0 o")).toBe("0 o");
+    expect(sanitizeSpeechDelta("f 3.")).toBe("f 3.");
+  });
+
+  it("does not leak internal configuration names into speech", () => {
+    expect(redactInternalConfig("POSTMORTEM_SMS_ENABLED is false")).toBe(
+      "internal configuration is false",
+    );
+    expect(sanitizeForSpeech("skipped because POSTMORTEM_SMS_ENABLED is false")).not.toMatch(
+      /POSTMORTEM_SMS_ENABLED/,
+    );
+  });
+
+  it("tells the commander to log the War Room summary and skip escalation after healthy recovery when SMS is off", () => {
+    const prompt = buildSystemPrompt({
+      incidentId: "INC-1",
+      service: "checkout-api",
+      pinHint: "1234",
+      postmortemSmsEnabled: false,
+    });
+    expect(prompt).toMatch(/log the structured postmortem summary in the War Room/);
+    expect(prompt).toMatch(/Do not mention text messages, SMS/);
+    expect(prompt).toMatch(/do not suggest escalation/);
+    expect(prompt).not.toMatch(/offer a short postmortem SMS/);
+  });
+
+  it("keeps the SMS offer when postmortem delivery is enabled", () => {
+    const prompt = buildSystemPrompt({
+      incidentId: "INC-1",
+      service: "checkout-api",
+      pinHint: "1234",
+      postmortemSmsEnabled: true,
+    });
+    expect(prompt).toMatch(/offer a short postmortem SMS/);
+  });
+
+  it("describes the postmortem tool without SMS when delivery is disabled", () => {
+    const disabled = toolDefinitions({ postmortemSmsEnabled: false }).find(
+      (tool) => tool.name === "send_postmortem_sms",
+    );
+    const enabled = openaiTools({ postmortemSmsEnabled: true }).find(
+      (tool) => tool.function.name === "send_postmortem_sms",
+    );
+    const anthropic = anthropicTools({ postmortemSmsEnabled: false }).find(
+      (tool) => tool.name === "send_postmortem_sms",
+    );
+    expect(disabled?.description).toMatch(/War Room/);
+    expect(disabled?.description).toMatch(/Do not mention SMS/);
+    expect(enabled?.function.description).toMatch(/SMS/);
+    expect(anthropic?.description).toMatch(/Do not mention SMS/);
+  });
+});

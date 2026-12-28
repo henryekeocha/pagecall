@@ -19,6 +19,7 @@ export class AnthropicClient implements LlmClient {
     private readonly apiKey: string,
     private readonly model: string,
     fetchImpl: FetchImpl = unboundFetch,
+    private readonly postmortemSmsEnabled = false,
   ) {
     this.fetchImpl = resolveFetch(fetchImpl);
   }
@@ -38,7 +39,7 @@ export class AnthropicClient implements LlmClient {
         max_tokens: 700,
         stream: true,
         system,
-        tools: anthropicTools(),
+        tools: anthropicTools({ postmortemSmsEnabled: this.postmortemSmsEnabled }),
         messages,
       }),
       signal: request.signal,

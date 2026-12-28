@@ -60,10 +60,10 @@ export async function sendSms(options: {
   const { config, to, body } = options;
   const doFetch = resolveFetch(options.fetchImpl);
   if (!config.postmortemSmsEnabled) {
-    return { skipped: true, reason: "POSTMORTEM_SMS_ENABLED is false" };
+    return { skipped: true, reason: "SMS delivery is disabled" };
   }
   if (!twilioConfigured(config)) {
-    return { skipped: true, reason: "Twilio credentials are not configured" };
+    return { skipped: true, reason: "SMS delivery is unavailable" };
   }
   const form = new URLSearchParams({
     To: to,

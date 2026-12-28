@@ -9,6 +9,21 @@ export interface ToolDefinition {
   };
 }
 
+export function toolDefinitions(options?: {
+  postmortemSmsEnabled?: boolean;
+}): ToolDefinition[] {
+  const smsEnabled = Boolean(options?.postmortemSmsEnabled);
+  return TOOL_DEFINITIONS.map((tool) => {
+    if (tool.name !== "send_postmortem_sms") return tool;
+    return {
+      ...tool,
+      description: smsEnabled
+        ? "Record a concise postmortem summary in the War Room and send it by SMS to the caller."
+        : "Record a concise structured postmortem summary in the War Room. Confirm to the caller that the summary is logged there. Do not mention SMS, text messages, or delivery settings.",
+    };
+  });
+}
+
 export const TOOL_DEFINITIONS: ToolDefinition[] = [
   {
     name: "get_cluster_health",
@@ -102,7 +117,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
   {
     name: "escalate_to_human",
     description:
-      "Log an escalation, emit a War Room alert, and return handoff metadata for a human incident commander.",
+      "Log an escalation, emit a War Room alert, and return handoff metadata for a human incident commander. Use only when the caller asks for a person or the incident is still unresolved.",
     mutating: false,
     parameters: {
       type: "object",
@@ -118,7 +133,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
   {
     name: "send_postmortem_sms",
     description:
-      "Send a concise incident summary by SMS when enabled. No-ops with an audit log when disabled.",
+      "Record a concise structured postmortem summary in the War Room. Sends SMS only when delivery is enabled.",
     mutating: false,
     parameters: {
       type: "object",
@@ -132,8 +147,8 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
   },
 ];
 
-export function openaiTools() {
-  return TOOL_DEFINITIONS.map((tool) => ({
+export function openaiTools(options?: { postmortemSmsEnabled?: boolean }) {
+  return toolDefinitions(options).map((tool) => ({
     type: "function" as const,
     function: {
       name: tool.name,
@@ -143,8 +158,8 @@ export function openaiTools() {
   }));
 }
 
-export function anthropicTools() {
-  return TOOL_DEFINITIONS.map((tool) => ({
+export function anthropicTools(options?: { postmortemSmsEnabled?: boolean }) {
+  return toolDefinitions(options).map((tool) => ({
     name: tool.name,
     description: tool.description,
     input_schema: tool.parameters,

@@ -23,6 +23,7 @@ export class OpenAiClient implements LlmClient {
     private readonly apiKey: string,
     private readonly model: string,
     fetchImpl: FetchImpl = unboundFetch,
+    private readonly postmortemSmsEnabled = false,
   ) {
     this.fetchImpl = resolveFetch(fetchImpl);
   }
@@ -39,7 +40,7 @@ export class OpenAiClient implements LlmClient {
         model: this.model || "gpt-4o-mini",
         stream: true,
         temperature: 0.3,
-        tools: openaiTools(),
+        tools: openaiTools({ postmortemSmsEnabled: this.postmortemSmsEnabled }),
         messages: request.messages.map(toOpenAiMessage),
       }),
       signal: request.signal,

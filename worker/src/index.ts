@@ -95,6 +95,7 @@ function emptySnapshot(
     cluster,
     deploys,
     escalation: null,
+    postmortem: null,
     spokenPreview: "",
   };
 }

@@ -18,6 +18,7 @@ export interface TranscriptTurn {
   text: string;
   interrupted?: boolean;
   partial?: boolean;
+  clearPartial?: boolean;
 }
 
 export interface ToolAuditEvent {
@@ -44,6 +45,13 @@ export interface EscalationRecord {
   handoff: Record<string, unknown>;
 }
 
+export interface PostmortemRecord {
+  ts: number;
+  summary: string;
+  channel: "sms" | "war-room";
+  smsSid?: string;
+}
+
 export interface IncidentSnapshot {
   incidentId: string;
   status: IncidentStatus;
@@ -64,6 +72,7 @@ export interface IncidentSnapshot {
   cluster: ClusterHealth;
   deploys: DeployHistory;
   escalation: EscalationRecord | null;
+  postmortem: PostmortemRecord | null;
   spokenPreview: string;
 }
 

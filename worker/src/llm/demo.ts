@@ -184,7 +184,10 @@ function replyAfterTool(name: string, content: string, pin: string | null): stri
     return "I have escalated to a human incident commander and posted the handoff in the War Room.";
   }
   if (name === "send_postmortem_sms") {
-    return "Postmortem SMS has been handled. I logged the result in the War Room.";
+    if (/SMS sent/i.test(content)) {
+      return "I sent the postmortem SMS and logged the summary in the War Room.";
+    }
+    return "The postmortem summary is logged in the War Room.";
   }
   if (pin) {
     return "I heard the PIN. Tell me if you want rollback or scale.";

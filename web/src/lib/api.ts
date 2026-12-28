@@ -1,5 +1,16 @@
 import type { IncidentSnapshot } from "../types";
 
+export interface WarRoomConfig {
+  k8sMode: "live" | "sandbox";
+  namespace: string;
+  deployment: string;
+  twilioConfigured: boolean;
+  smsEnabled: boolean;
+  maxCallDurationSec: number;
+  llmProvider: string;
+  signatureValidation: boolean;
+}
+
 async function parse<T>(response: Response): Promise<T> {
   const data = (await response.json()) as T & { error?: string };
   if (!response.ok) {
@@ -10,6 +21,10 @@ async function parse<T>(response: Response): Promise<T> {
 
 export async function fetchCurrent(): Promise<IncidentSnapshot> {
   return parse<IncidentSnapshot>(await fetch("/api/incidents/current"));
+}
+
+export async function fetchConfig(): Promise<WarRoomConfig> {
+  return parse<WarRoomConfig>(await fetch("/api/config"));
 }
 
 export async function injectFault(): Promise<IncidentSnapshot> {

@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useIncidentSocket } from "./hooks/useIncidentSocket";
-import { injectFault, resetHealthy, simSocketUrl, triggerCall } from "./lib/api";
+import { fetchConfig, injectFault, resetHealthy, simSocketUrl, triggerCall } from "./lib/api";
 import type { IncidentSnapshot, TranscriptTurn } from "./types";
 
 function formatMttr(ms: number | null): string {
@@ -26,12 +26,19 @@ export default function App() {
   const [simOn, setSimOn] = useState(false);
   const [simText, setSimText] = useState("What's the status of checkout-api?");
   const [now, setNow] = useState(Date.now());
+  const [twilioConfigured, setTwilioConfigured] = useState(false);
   const simRef = useRef<WebSocket | null>(null);
   const transcriptPane = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     const timer = window.setInterval(() => setNow(Date.now()), 250);
     return () => window.clearInterval(timer);
+  }, []);
+
+  useEffect(() => {
+    void fetchConfig()
+      .then((config) => setTwilioConfigured(config.twilioConfigured))
+      .catch(() => setTwilioConfigured(false));
   }, []);
 
   useEffect(() => {
@@ -282,6 +289,14 @@ export default function App() {
                 Escalated: {snapshot.escalation.reason}
               </div>
             )}
+            {snapshot?.postmortem && (
+              <div className="mt-3 rounded-lg border border-emerald-400/30 bg-emerald-500/10 px-3 py-2 text-sm text-emerald-100">
+                <div className="text-[11px] uppercase tracking-[0.16em] text-emerald-300">
+                  Postmortem summary
+                </div>
+                <p className="mt-1 leading-6">{snapshot.postmortem.summary}</p>
+              </div>
+            )}
           </div>
 
           <div className="rounded-2xl border border-[var(--line)] bg-[var(--panel)] p-4">
@@ -365,7 +380,9 @@ export default function App() {
               </p>
             )}
             <p className="text-xs text-[var(--muted)]">
-              Outbound calls need Twilio credentials and a public URL. Local review can use the simulator instead.
+              {twilioConfigured
+                ? "Live Twilio calling is active."
+                : "Outbound calls need Twilio credentials and a public URL. Local review can use the simulator instead."}
             </p>
           </div>
         </div>

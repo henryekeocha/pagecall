@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { sanitizeSpeechDelta } from "../src/llm/prompt";
+import { sanitizeForSpeech, sanitizeSpeechDelta } from "../src/llm/prompt";
 import type { LlmClient, LlmStreamEvent, LlmStreamRequest } from "../src/llm/types";
 import { parseRelayMessage, textToken } from "../src/twilio/protocol";
 import { ConversationSession } from "../src/twilio/session";
@@ -188,5 +188,74 @@ describe("ConversationRelay protocol", () => {
     expect(sanitizeSpeechDelta(" 3.")).toBe(" 3.");
     expect(sanitizeSpeechDelta("0 o")).toBe("0 o");
     expect(sanitizeSpeechDelta("f 3.")).toBe("f 3.");
+  });
+
+  it("speaks CHECKOUT_DB_DSN as separate words instead of a smashed identifier", async () => {
+    const sent: unknown[] = [];
+    const session = new ConversationSession(
+      new ScriptedSpeechClient(["Pods failed because CHECKOUT_DB_DSN is missing."]),
+      hooks(sent),
+    );
+    await session.handle({
+      type: "prompt",
+      voicePrompt: "Why is checkout-api crashing?",
+      last: true,
+    });
+    expect(spokenRelayText(sent)).toBe("Pods failed because checkout DB DSN is missing.");
+    expect(spokenRelayText(sent)).not.toContain("CHECKOUTDBDSN");
+    expect(sanitizeForSpeech("CHECKOUT_DB_DSN")).toBe("checkout DB DSN");
+  });
+
+  it("clears the streaming transcript when an agent turn completes", async () => {
+    const transcripts: Array<{ text: string; partial?: boolean; clearPartial?: boolean }> = [];
+    const sent: unknown[] = [];
+    const session = new ConversationSession(new ScriptedSpeechClient(["Checkout ", "API ", "is healthy."]), {
+      ...hooks(sent),
+      onTranscript: (_role, text, extra) => {
+        transcripts.push({ text, partial: extra?.partial, clearPartial: extra?.clearPartial });
+      },
+    });
+    await session.handle({
+      type: "prompt",
+      voicePrompt: "What is the status?",
+      last: true,
+    });
+    expect(transcripts.some((turn) => turn.partial && turn.text.includes("Checkout"))).toBe(true);
+    expect(transcripts.at(-1)).toMatchObject({ text: "Checkout API is healthy." });
+    expect(transcripts.at(-1)?.partial).toBeFalsy();
+    expect(transcripts.filter((turn) => turn.partial).length).toBeGreaterThan(0);
+  });
+
+  it("clears the streaming placeholder when a turn is interrupted", async () => {
+    const llm = new SlowClient();
+    const sent: unknown[] = [];
+    const transcripts: Array<{ text: string; partial?: boolean; clearPartial?: boolean; interrupted?: boolean }> = [];
+    const session = new ConversationSession(llm, {
+      ...hooks(sent),
+      onTranscript: (_role, text, extra) => {
+        transcripts.push({
+          text,
+          partial: extra?.partial,
+          clearPartial: extra?.clearPartial,
+          interrupted: extra?.interrupted,
+        });
+      },
+    });
+
+    const turn = session.handle({
+      type: "prompt",
+      voicePrompt: "What is going on?",
+      last: true,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    await session.handle({
+      type: "interrupt",
+      utteranceUntilInterrupt: "Checkout ",
+      durationUntilInterruptMs: 180,
+    });
+    await turn;
+
+    expect(transcripts.some((item) => item.interrupted || item.clearPartial)).toBe(true);
+    expect(transcripts.at(-1)?.partial).toBeFalsy();
   });
 });
