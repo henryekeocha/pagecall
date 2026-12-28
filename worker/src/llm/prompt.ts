@@ -38,13 +38,27 @@ The War Room confirmation PIN is ${options.pinHint}. Ask the caller to read it b
 ${memory}`;
 }
 
-export function sanitizeForSpeech(text: string): string {
+function stripSpeechMarkup(text: string): string {
   return text
     .replace(/```[\s\S]*?```/g, " ")
     .replace(/`[^`]*`/g, " ")
     .replace(/\{[\s\S]*\}/g, " ")
     .replace(/\[[\s\S]*\]/g, " ")
     .replace(/[#*_>~]/g, "")
-    .replace(/\s+/g, " ")
-    .trim();
+    .replace(/\s+/g, " ");
+}
+
+export function sanitizeForSpeech(text: string): string {
+  return stripSpeechMarkup(text).trim();
+}
+
+export function sanitizeSpeechDelta(text: string): string {
+  if (!text) return "";
+  const leadingSpace = /^\s/.test(text);
+  const trailingSpace = /\s$/.test(text);
+  const cleaned = stripSpeechMarkup(text).trim();
+  if (!cleaned) {
+    return /\s/.test(text) ? " " : "";
+  }
+  return `${leadingSpace ? " " : ""}${cleaned}${trailingSpace ? " " : ""}`;
 }

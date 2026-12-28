@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { sanitizeSpeechDelta } from "../src/llm/prompt";
 import type { LlmClient, LlmStreamEvent, LlmStreamRequest } from "../src/llm/types";
 import { parseRelayMessage, textToken } from "../src/twilio/protocol";
 import { ConversationSession } from "../src/twilio/session";
@@ -29,6 +30,29 @@ class SlowClient implements LlmClient {
     }
     yield { type: "done" };
   }
+}
+
+class ScriptedSpeechClient implements LlmClient {
+  readonly provider = "anthropic" as const;
+
+  constructor(private readonly tokens: string[]) {}
+
+  async *stream(_request: LlmStreamRequest): AsyncIterable<LlmStreamEvent> {
+    for (const token of this.tokens) {
+      yield { type: "token", token };
+    }
+    yield { type: "done" };
+  }
+}
+
+function spokenRelayText(sent: unknown[]): string {
+  return sent
+    .filter((item): item is { type: string; token: string; last: boolean } => {
+      return Boolean(item && typeof item === "object" && (item as { type?: string }).type === "text");
+    })
+    .filter((item) => item.last !== true)
+    .map((item) => item.token)
+    .join("");
 }
 
 function hooks(sent: unknown[]) {
@@ -131,5 +155,38 @@ describe("ConversationRelay protocol", () => {
     expect(bargeIns).toEqual(["Checkout "]);
     const lastTokens = sent.filter((item) => (item as { last?: boolean }).last === true);
     expect(lastTokens.length).toBe(0);
+  });
+
+  it("keeps original whitespace when streamed deltas split mid-word", async () => {
+    const sent: unknown[] = [];
+    const session = new ConversationSession(
+      new ScriptedSpeechClient(["Ready replicas are 0 o", "f 3."]),
+      hooks(sent),
+    );
+    await session.handle({
+      type: "prompt",
+      voicePrompt: "What is the replica count?",
+      last: true,
+    });
+    expect(spokenRelayText(sent)).toBe("Ready replicas are 0 of 3.");
+    expect(session.spokenText).toBe("Ready replicas are 0 of 3.");
+  });
+
+  it("keeps a leading space when a streamed delta begins with whitespace", async () => {
+    const sent: unknown[] = [];
+    const session = new ConversationSession(
+      new ScriptedSpeechClient(["Ready replicas are 0 of", " 3."]),
+      hooks(sent),
+    );
+    await session.handle({
+      type: "prompt",
+      voicePrompt: "What is the replica count?",
+      last: true,
+    });
+    expect(spokenRelayText(sent)).toBe("Ready replicas are 0 of 3.");
+    expect(session.spokenText).toBe("Ready replicas are 0 of 3.");
+    expect(sanitizeSpeechDelta(" 3.")).toBe(" 3.");
+    expect(sanitizeSpeechDelta("0 o")).toBe("0 o");
+    expect(sanitizeSpeechDelta("f 3.")).toBe("f 3.");
   });
 });
