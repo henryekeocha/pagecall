@@ -37,8 +37,8 @@ interface InitPayload {
   injectFault: boolean;
 }
 
-const CLUSTER_CACHE_MS = 4000;
-const CLUSTER_REFRESH_ALARM_MS = 8000;
+const CLUSTER_CACHE_MS = 15000;
+const CLUSTER_REFRESH_ALARM_MS = 20000;
 
 export class IncidentRoom extends DurableObject<Env> {
   private session: ConversationSession | null = null;

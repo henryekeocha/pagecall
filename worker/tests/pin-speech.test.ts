@@ -11,6 +11,8 @@ describe("PIN speech guard", () => {
   it("detects a spoken PIN request", () => {
     expect(isPinRequest("Please read back the 4-digit War Room confirmation PIN.")).toBe(true);
     expect(isPinRequest("Checkout API is healthy on revision 20.")).toBe(false);
+    expect(isPinRequest("I logged the confirmation in the War Room.")).toBe(false);
+    expect(isPinRequest("Rollback confirmation is recorded.")).toBe(false);
   });
 
   it("allows another PIN request only after a mutate ask or a wrong PIN", () => {
@@ -30,5 +32,11 @@ describe("PIN speech guard", () => {
         "Checkout API is healthy. Please read back the confirmation PIN. I can write the postmortem next.",
       ),
     ).toBe("Checkout API is healthy. I can write the postmortem next.");
+  });
+
+  it("keeps unrelated confirmation sentences", () => {
+    expect(stripPinRequests("The rollback confirmation is logged. Checkout API is healthy.")).toBe(
+      "The rollback confirmation is logged. Checkout API is healthy.",
+    );
   });
 });

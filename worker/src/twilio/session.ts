@@ -8,6 +8,7 @@ import { isMutatingTool } from "../tools/definitions";
 import {
   isPinRequest,
   pinRepeatAllowed,
+  sentenceMayAskForPin,
   splitSpokenSentences,
   stripPinRequests,
 } from "./pin-speech";
@@ -229,7 +230,18 @@ export class ConversationSession {
       this.emitSpeech(spoken);
       return;
     }
-    this.pinSentence = joinSpeech(this.pinSentence, spoken);
+    const next = joinSpeech(this.pinSentence, spoken);
+    if (!this.pinSentence && !sentenceMayAskForPin(next) && !/[.!?]\s*$/.test(next)) {
+      this.emitSpeech(spoken);
+      return;
+    }
+    this.pinSentence = next;
+    if (!sentenceMayAskForPin(this.pinSentence) && /[.!?]\s*$/.test(this.pinSentence)) {
+      const ready = this.pinSentence;
+      this.pinSentence = "";
+      this.emitSpeech(ready);
+      return;
+    }
     this.flushPinBuffer(false);
   }
 
@@ -334,9 +346,15 @@ export class ConversationSession {
         }
 
         this.flushPinBuffer(true);
-        let spokenBody = sanitizeForSpeech(this.spoken || assistantText) || assistantText || "I am still here.";
+        let spokenBody = sanitizeForSpeech(this.spoken || assistantText) || assistantText;
         if (this.stripPinThisTurn) {
-          spokenBody = stripPinRequests(spokenBody) || "I am still on the line.";
+          spokenBody = stripPinRequests(spokenBody);
+        }
+        if (!spokenBody) {
+          this.hooks.sendRelay(textToken("", true));
+          this.turnCount += 1;
+          settled = true;
+          return;
         }
         if (isPinRequest(spokenBody)) this.notePinRequested();
         this.hooks.sendRelay(textToken("", true));

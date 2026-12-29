@@ -3,12 +3,24 @@ import { fetchCurrent, uiSocketUrl } from "../lib/api";
 import { applyTranscriptEvent, reconcilePartial } from "../lib/transcript";
 import type { IncidentSnapshot, TranscriptTurn, UiEvent } from "../types";
 
-function pollDelay(snapshot: IncidentSnapshot | null): number {
-  if (!snapshot || snapshot.incidentId === "STANDBY") return 12000;
-  if (snapshot.status === "investigating" || snapshot.status === "mitigating" || snapshot.callActive) {
-    return 4000;
+const MIN_FETCH_MS = 4000;
+const POLL_CONNECTED_MS = 20000;
+const POLL_DISCONNECTED_MS = 8000;
+const BACKOFF_START_MS = 2000;
+const BACKOFF_MAX_MS = 60000;
+
+function unavailableMessage(error: unknown): string {
+  const message = error instanceof Error ? error.message : "War Room is unavailable.";
+  if (/durable objects free tier|unavailable|failed to fetch|429|500/i.test(message)) {
+    return "War Room is unavailable. Retrying with backoff.";
   }
-  return 12000;
+  return message;
+}
+
+function pollDelay(snapshot: IncidentSnapshot | null, connected: boolean): number {
+  if (!connected) return POLL_DISCONNECTED_MS;
+  if (!snapshot || snapshot.incidentId === "STANDBY") return POLL_CONNECTED_MS;
+  return POLL_CONNECTED_MS;
 }
 
 export function useIncidentSocket(enabled = true) {
@@ -19,6 +31,7 @@ export function useIncidentSocket(enabled = true) {
   const socketRef = useRef<WebSocket | null>(null);
   const snapshotRef = useRef<IncidentSnapshot | null>(null);
   const partialRef = useRef<TranscriptTurn | null>(null);
+  const connectedRef = useRef(false);
 
   function commitSnapshot(next: IncidentSnapshot) {
     snapshotRef.current = next;
@@ -38,39 +51,78 @@ export function useIncidentSocket(enabled = true) {
     let retry: number | undefined;
     let pollTimer: number | undefined;
     let inFlight = false;
+    let socketGeneration = 0;
+    let backoffMs = BACKOFF_START_MS;
+    let lastFetchAt = 0;
 
-    async function boot() {
-      if (inFlight || document.hidden) return;
+    function setLive(next: boolean) {
+      connectedRef.current = next;
+      setConnected(next);
+    }
+
+    function scheduleRetry() {
+      if (cancelled || retry) return;
+      const wait = backoffMs;
+      backoffMs = Math.min(BACKOFF_MAX_MS, backoffMs * 2);
+      retry = window.setTimeout(() => {
+        retry = undefined;
+        void boot();
+      }, wait);
+    }
+
+    async function loadCurrent(force = false): Promise<IncidentSnapshot | null> {
+      const now = Date.now();
+      if (!force && now - lastFetchAt < MIN_FETCH_MS) return snapshotRef.current;
+      if (inFlight) return snapshotRef.current;
       inFlight = true;
+      lastFetchAt = now;
       try {
         const current = await fetchCurrent();
-        if (cancelled) return;
+        if (cancelled) return current;
         commitSnapshot(current);
         setError(null);
-        connect(current.incidentId);
+        backoffMs = BACKOFF_START_MS;
+        return current;
       } catch (err) {
-        if (!cancelled) setError(err instanceof Error ? err.message : "Failed to load incident");
+        if (!cancelled) setError(unavailableMessage(err));
+        scheduleRetry();
+        return null;
       } finally {
         inFlight = false;
       }
     }
 
     function connect(incidentId: string) {
-      socketRef.current?.close();
+      const previous = socketRef.current;
+      socketGeneration += 1;
+      const generation = socketGeneration;
+      if (previous) {
+        previous.onclose = null;
+        previous.close();
+      }
       if (!incidentId || incidentId === "STANDBY") {
-        setConnected(false);
+        socketRef.current = null;
+        setLive(false);
         return;
       }
       const socket = new WebSocket(uiSocketUrl(incidentId));
       socketRef.current = socket;
-      socket.onopen = () => setConnected(true);
+      socket.onopen = () => {
+        if (cancelled || generation !== socketGeneration) return;
+        setLive(true);
+        backoffMs = BACKOFF_START_MS;
+      };
       socket.onclose = () => {
-        setConnected(false);
-        retry = window.setTimeout(() => {
-          void boot();
-        }, 1500);
+        if (cancelled || generation !== socketGeneration) return;
+        setLive(false);
+        scheduleRetry();
+      };
+      socket.onerror = () => {
+        if (cancelled || generation !== socketGeneration) return;
+        setLive(false);
       };
       socket.onmessage = (event) => {
+        if (cancelled || generation !== socketGeneration) return;
         const message = JSON.parse(String(event.data)) as UiEvent;
         if (message.type === "snapshot" || message.type === "cluster" || message.type === "status") {
           commitSnapshot(message.payload as IncidentSnapshot);
@@ -82,34 +134,32 @@ export function useIncidentSocket(enabled = true) {
           snapshotRef.current = next.snapshot;
           setSnapshot(next.snapshot);
           commitPartial(next.partial);
-          return;
-        }
-        if (message.type === "tool" || message.type === "guardrail" || message.type === "barge_in") {
-          void poll();
         }
       };
     }
 
+    async function boot() {
+      if (cancelled || document.hidden) return;
+      const current = await loadCurrent(true);
+      if (!current || cancelled) return;
+      const socket = socketRef.current;
+      if (socket?.readyState === WebSocket.OPEN && socket.url.includes(encodeURIComponent(current.incidentId))) {
+        return;
+      }
+      connect(current.incidentId);
+    }
+
     async function poll() {
-      if (cancelled || inFlight || document.hidden) return;
-      inFlight = true;
-      try {
-        const current = await fetchCurrent();
-        if (cancelled) return;
-        commitSnapshot(current);
-        const activeId = current.incidentId;
-        const socket = socketRef.current;
-        const socketUrl = socket?.url ?? "";
-        if (
-          activeId !== "STANDBY" &&
-          (socket?.readyState !== WebSocket.OPEN || !socketUrl.includes(encodeURIComponent(activeId)))
-        ) {
-          connect(activeId);
-        }
-      } catch {
-        // Keep the last snapshot if a poll fails.
-      } finally {
-        inFlight = false;
+      if (cancelled || document.hidden) return;
+      const current = await loadCurrent(false);
+      if (!current || cancelled) return;
+      const socket = socketRef.current;
+      const socketUrl = socket?.url ?? "";
+      if (
+        current.incidentId !== "STANDBY" &&
+        (socket?.readyState !== WebSocket.OPEN || !socketUrl.includes(encodeURIComponent(current.incidentId)))
+      ) {
+        connect(current.incidentId);
       }
     }
 
@@ -119,11 +169,11 @@ export function useIncidentSocket(enabled = true) {
         void poll().finally(() => {
           if (!cancelled) schedulePoll();
         });
-      }, pollDelay(snapshotRef.current));
+      }, pollDelay(snapshotRef.current, connectedRef.current));
     }
 
     function onVisibility() {
-      if (!document.hidden) void poll();
+      if (!document.hidden) void boot();
     }
 
     if (!enabled) {
@@ -139,10 +189,15 @@ export function useIncidentSocket(enabled = true) {
 
     return () => {
       cancelled = true;
+      socketGeneration += 1;
       if (pollTimer) window.clearTimeout(pollTimer);
       if (retry) window.clearTimeout(retry);
       document.removeEventListener("visibilitychange", onVisibility);
-      socketRef.current?.close();
+      const socket = socketRef.current;
+      if (socket) {
+        socket.onclose = null;
+        socket.close();
+      }
     };
   }, [enabled]);
 
