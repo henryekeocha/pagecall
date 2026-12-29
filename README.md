@@ -110,8 +110,9 @@ The Vitest suite covers ConversationRelay parsing and barge-in abort, streamed s
 
 TwiML returned by `/twilio/inbound`:
 
-- Deepgram Flux transcription with a 3500 ms speech timeout ceiling and a 0.75 end-of-turn threshold
-- hints for checkout-api, CrashLoopBackOff, rollback, Kubernetes terms, and spoken PIN digits
+- Deepgram Flux transcription with the Flux default silence ceiling and a 0.7 end-of-turn threshold
+- Deepgram smart formatting so spoken PIN digits are written as numbers
+- hints for checkout-api, CrashLoopBackOff, rollback, Kubernetes, and the confirmation PIN
 - `interruptible="true"` for barge-in, with backchannel and echo filtering so short acknowledgements do not steal the turn
 - DTMF detection so the PIN can be keyed in
 - a short welcome greeting

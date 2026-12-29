@@ -1,10 +1,24 @@
 import type { ChatMessage } from "../types";
 import { extractPin } from "../tools/pin";
+import {
+  callerAskedForHuman,
+  HANDOFF_SPOKEN,
+  isAmbiguousHandoff,
+  isClosingRemark,
+} from "../twilio/ack";
 import type { LlmClient, LlmStreamEvent, LlmStreamRequest } from "./types";
 
 function lastUser(messages: ChatMessage[]): string {
   for (let i = messages.length - 1; i >= 0; i -= 1) {
     if (messages[i]?.role === "user") return messages[i]?.content ?? "";
+  }
+  return "";
+}
+
+function previousAssistant(messages: ChatMessage[]): string {
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    if (messages[i]?.role === "user") continue;
+    if (messages[i]?.role === "assistant" && messages[i]?.content) return messages[i]?.content ?? "";
   }
   return "";
 }
@@ -19,9 +33,12 @@ function lastToolSinceUser(messages: ChatMessage[]): ChatMessage | undefined {
   return undefined;
 }
 
+function historyText(messages: ChatMessage[]): string {
+  return messages.map((message) => message.content).join(" ");
+}
+
 function spokenTokens(text: string): string[] {
-  const parts = text.split(/(\s+)/).filter((part) => part.length > 0);
-  return parts;
+  return text.split(/(\s+)/).filter((part) => part.length > 0);
 }
 
 export class DemoSreClient implements LlmClient {
@@ -30,16 +47,29 @@ export class DemoSreClient implements LlmClient {
   async *stream(request: LlmStreamRequest): AsyncIterable<LlmStreamEvent> {
     if (request.signal?.aborted) return;
     const tool = lastToolSinceUser(request.messages);
-    const user = lastUser(request.messages).toLowerCase();
-    const pin = extractPin(lastUser(request.messages));
+    const rawUser = lastUser(request.messages);
+    const user = rawUser.toLowerCase();
+    const pin = extractPin(rawUser);
+    const history = historyText(request.messages);
+    const postmortemDone = /postmortem summary logged|logged the postmortem/i.test(history);
 
     if (tool) {
-      const reply = replyAfterTool(tool.name ?? "", tool.content, pin);
+      const reply = replyAfterTool(tool.name ?? "", tool.content, pin, postmortemDone);
       yield* emit(reply, request.signal);
       return;
     }
 
-    if (!user || /hello|hi|hey|calling|incident|sev/.test(user) && user.length < 80) {
+    if (isClosingRemark(rawUser)) {
+      yield* emit(
+        postmortemDone
+          ? "You're welcome. Checkout API is stable, and the notes are already on the incident page."
+          : "You're welcome. I'll stay here if you need anything else.",
+        request.signal,
+      );
+      return;
+    }
+
+    if (!user || (/^(hello|hi|hey)\b|\b(calling|incident|sev1)\b/.test(user) && user.length < 80)) {
       yield* emit(
         "This is the incident commander. Checkout API looks like a SEV1. I can inspect cluster health now. Say the word and I will start.",
         request.signal,
@@ -47,14 +77,14 @@ export class DemoSreClient implements LlmClient {
       return;
     }
 
-    if (/human|escalate|on[- ]call lead|a person|real person/.test(user)) {
+    if (callerAskedForHuman(rawUser, previousAssistant(request.messages))) {
       yield {
         type: "tool_calls",
         calls: [
           {
             id: "demo-escalate",
             name: "escalate_to_human",
-            arguments: { reason: lastUser(request.messages) },
+            arguments: { reason: rawUser },
           },
         ],
       };
@@ -62,7 +92,28 @@ export class DemoSreClient implements LlmClient {
       return;
     }
 
+    if (isAmbiguousHandoff(rawUser)) {
+      yield* emit(
+        "Do you want me to save a handoff on the incident page for the on-call engineer, or should I keep working this myself?",
+        request.signal,
+      );
+      return;
+    }
+
+    if (/recheck health|check health/.test(user) && /postmortem/.test(user)) {
+      yield {
+        type: "tool_calls",
+        calls: [{ id: "demo-health", name: "get_cluster_health", arguments: {} }],
+      };
+      yield { type: "done" };
+      return;
+    }
+
     if (/sms|postmortem|text me/.test(user)) {
+      if (postmortemDone) {
+        yield* emit("The postmortem is already logged on the incident page.", request.signal);
+        return;
+      }
       yield {
         type: "tool_calls",
         calls: [
@@ -70,8 +121,7 @@ export class DemoSreClient implements LlmClient {
             id: "demo-sms",
             name: "log_postmortem",
             arguments: {
-              summary:
-                "SEV1 checkout-api recovered after rollback of the bad v2 rollout.",
+              summary: "SEV1 checkout-api recovered after rollback of the bad v2 rollout.",
             },
           },
         ],
@@ -107,7 +157,7 @@ export class DemoSreClient implements LlmClient {
       return;
     }
 
-    if (/roll ?back|undo|previous revision|revert/.test(user) || pin) {
+    if (/roll ?back|roll it back|undo|previous revision|revert/.test(user) || pin) {
       if (!pin) {
         yield* emit(
           "I can roll checkout-api back to the previous revision. First read me the 4-digit confirmation PIN from the War Room.",
@@ -147,20 +197,32 @@ export class DemoSreClient implements LlmClient {
       return;
     }
 
-    yield {
-      type: "tool_calls",
-      calls: [{ id: "demo-health", name: "get_cluster_health", arguments: {} }],
-    };
-    yield { type: "done" };
+    if (/status|health|ready|replica|check/.test(user)) {
+      yield {
+        type: "tool_calls",
+        calls: [{ id: "demo-health", name: "get_cluster_health", arguments: {} }],
+      };
+      yield { type: "done" };
+      return;
+    }
+
+    yield* emit("What should I check next: health, logs, or the latest deploy?", request.signal);
   }
 }
 
-function replyAfterTool(name: string, content: string, pin: string | null): string {
+function replyAfterTool(
+  name: string,
+  content: string,
+  pin: string | null,
+  postmortemDone: boolean,
+): string {
   if (name === "get_cluster_health") {
     if (/unhealthy|CrashLoop|0 of/i.test(content)) {
-      return "Checkout API is down. Ready replicas are at zero and pods are crash looping. I will check the latest rollout and error logs next unless you want a rollback.";
+      return "Checkout API is down. Ready replicas are at zero and pods are crash looping. I can check the latest rollout and error logs next.";
     }
-    return "Checkout API is healthy. All desired replicas are ready. I can stay on the line if you want a postmortem.";
+    return postmortemDone
+      ? "Checkout API is still healthy. All desired replicas are ready."
+      : "Checkout API is healthy. All desired replicas are ready.";
   }
   if (name === "inspect_recent_deploys") {
     return "The latest revision shipped a release candidate image. The previous revision was the last healthy build. A rollback is the fastest recovery if you confirm with the PIN.";
@@ -181,7 +243,10 @@ function replyAfterTool(name: string, content: string, pin: string | null): stri
     return "Scale request accepted. I am watching replica counts now.";
   }
   if (name === "escalate_to_human") {
-    return "I recorded a handoff in the War Room. No human was paged or called.";
+    if (/not recorded|confirm/i.test(content)) {
+      return "Do you want me to save a handoff on the incident page for the on-call engineer?";
+    }
+    return HANDOFF_SPOKEN;
   }
   if (name === "send_postmortem_sms" || name === "log_postmortem") {
     if (/SMS sent/i.test(content)) {

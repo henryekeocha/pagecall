@@ -15,5 +15,6 @@ describe("War Room audit labels", () => {
 
   it("formats redacted tool inputs", () => {
     expect(formatArgs({ deployment: "checkout-api", pin: "****" })).toContain("pin: ****");
+    expect(formatArgs({})).toBe("");
   });
 });

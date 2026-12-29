@@ -126,10 +126,12 @@ describe("ConversationRelay protocol", () => {
     expect(twiml).toContain("welcomeGreeting=");
     expect(twiml).toContain('transcriptionProvider="Deepgram"');
     expect(twiml).toContain('speechModel="flux"');
-    expect(twiml).toContain('speechTimeout="3500"');
+    expect(twiml).not.toContain("speechTimeout=");
+    expect(twiml).toContain('eotThreshold="0.7"');
+    expect(twiml).toContain('deepgramSmartFormat="true"');
     expect(twiml).toContain("checkout-api");
     expect(twiml).toContain("CrashLoopBackOff");
-    expect(twiml).toContain("cut to the chase");
+    expect(twiml).not.toContain("cut to the chase");
     expect(twiml).toContain('echoPromptFiltering="true"');
   });
 
@@ -158,8 +160,22 @@ describe("ConversationRelay protocol", () => {
       voicePrompt: "What is the status of checkout-api?",
       last: true,
     });
-    expect(spokenRelayText(sent)).toMatch(/Okay, I'll check/);
+    expect(spokenRelayText(sent)).toMatch(/Okay|Got it|On it|Alright|I'll check/);
     expect(spokenRelayText(sent)).toMatch(/Checkout API is healthy/);
+  });
+
+  it("does not acknowledge a closing thank-you and does not start a health check", async () => {
+    const sent: unknown[] = [];
+    const session = new ConversationSession(new (await import("../src/llm/demo")).DemoSreClient(), hooks(sent));
+    await session.handle({ type: "setup", callSid: "SIM", from: "+15555550100" });
+    await session.handle({
+      type: "prompt",
+      voicePrompt: "Thank you. Alright. Thank you.",
+      last: true,
+    });
+    expect(spokenRelayText(sent)).toMatch(/welcome/i);
+    expect(spokenRelayText(sent)).not.toMatch(/check health/i);
+    expect(spokenRelayText(sent)).not.toMatch(/postmortem/i);
   });
 
   it("does not duplicate a completed agent turn when barge-in arrives after speech", async () => {

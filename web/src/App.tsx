@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useIncidentSocket } from "./hooks/useIncidentSocket";
 import { fetchConfig, injectFault, resetHealthy, simSocketUrl, triggerCall } from "./lib/api";
-import { formatArgs, toolLabel, toolOutcome } from "./lib/audit";
-import type { IncidentSnapshot, TranscriptTurn } from "./types";
+import { compactSummary, formatArgs, toolLabel, toolOutcome } from "./lib/audit";
+import type { GuardrailEvent, IncidentSnapshot, ToolAuditEvent, TranscriptTurn } from "./types";
 
 function formatMttr(ms: number | null): string {
   if (ms === null) return "00:00";
@@ -147,18 +147,20 @@ export default function App() {
   const desired = snapshot?.cluster.desiredReplicas ?? 0;
   const replicaPct = desired > 0 ? Math.round((ready / desired) * 100) : 0;
   const replicaFill = snapshot?.cluster.healthy ? Math.max(replicaPct, 8) : Math.max(replicaPct, 8);
-  const guardrailByAction = new Map(
-    (snapshot?.guardrails ?? []).map((event) => [event.action, event]),
-  );
+  function guardrailFor(tool: ToolAuditEvent): GuardrailEvent | undefined {
+    return (snapshot?.guardrails ?? [])
+      .filter((event) => event.action === tool.name && Math.abs(event.ts - tool.ts) < 5000)
+      .sort((a, b) => Math.abs(a.ts - tool.ts) - Math.abs(b.ts - tool.ts))[0];
+  }
 
   return (
     <div className="war-room">
-      <header className="panel px-4 py-3">
-        <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
+      <header className="panel px-3 py-2">
+        <div className="flex flex-col gap-2 lg:flex-row lg:items-center lg:justify-between">
           <div className="min-w-0">
-            <div className="text-xs uppercase tracking-[0.24em] text-[var(--muted)]">pagecall</div>
-            <div className="mt-1 flex flex-wrap items-center gap-2">
-              <h1 className="text-xl font-semibold wrap-anywhere">{snapshot?.title ?? "War Room"}</h1>
+            <div className="text-[11px] uppercase tracking-[0.24em] text-[var(--muted)]">pagecall</div>
+            <div className="mt-0.5 flex flex-wrap items-center gap-2">
+              <h1 className="text-lg font-semibold wrap-anywhere">{snapshot?.title ?? "War Room"}</h1>
               <span className="mono rounded-md border border-[var(--line)] px-2 py-0.5 text-xs text-[var(--cyan)]">
                 {snapshot?.incidentId ?? "loading"}
               </span>
@@ -182,6 +184,59 @@ export default function App() {
             </span>
           </div>
         </div>
+        <div className="mt-2 flex flex-col gap-2 border-t border-[var(--line)] pt-2 lg:flex-row lg:items-center">
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              className="rounded-lg bg-red-500 px-3 py-1.5 text-sm font-semibold text-white disabled:opacity-50"
+              disabled={Boolean(busy)}
+              onClick={() => void run("inject", injectFault)}
+            >
+              {busy === "inject" ? "Injecting..." : "Inject SEV1 Fault"}
+            </button>
+            <button
+              type="button"
+              className="rounded-lg bg-emerald-400 px-3 py-1.5 text-sm font-semibold text-slate-950 disabled:opacity-50"
+              disabled={Boolean(busy)}
+              onClick={() => void run("reset", resetHealthy)}
+            >
+              {busy === "reset" ? "Resetting..." : "Reset Healthy"}
+            </button>
+          </div>
+          <div className="flex min-w-0 flex-1 flex-col gap-1 sm:flex-row sm:items-center">
+            <label htmlFor="outbound-phone" className="sr-only">
+              Trigger outbound call
+            </label>
+            <input
+              id="outbound-phone"
+              value={phone}
+              onChange={(event) => setPhone(event.target.value)}
+              placeholder="Outbound phone, E.164"
+              className="w-full flex-1 rounded-lg border border-[var(--line)] bg-black/30 px-3 py-1.5 text-sm outline-none"
+            />
+            <button
+              type="button"
+              className="rounded-lg bg-amber-400 px-3 py-1.5 text-sm font-semibold whitespace-nowrap text-slate-950 disabled:opacity-50"
+              disabled={Boolean(busy)}
+              onClick={() =>
+                void run("call", async () => {
+                  const result = await triggerCall(phone);
+                  if (result.call && typeof result.call === "object" && "skipped" in result.call) {
+                    setNotice(String((result.call as { reason?: string }).reason ?? "Call skipped"));
+                  }
+                  return result;
+                })
+              }
+            >
+              {busy === "call" ? "Calling..." : "Call"}
+            </button>
+          </div>
+        </div>
+        {(error || notice) && (
+          <p className="mt-2 rounded-lg border border-amber-400/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-100 wrap-anywhere">
+            {error || notice}
+          </p>
+        )}
       </header>
 
       <main className="war-grid">
@@ -233,34 +288,38 @@ export default function App() {
             <h2 className="text-sm font-semibold uppercase tracking-[0.18em] text-[var(--muted)]">
               Tool Execution & Audit
             </h2>
-            <p className="mt-2 mb-3 text-xs leading-5 text-[var(--muted)]">
-              Each row is one action the commander took during this incident. It shows what ran, whether it succeeded, how long it took, and any PIN guardrail decision. These records stay in this incident room.
+            <p className="mt-1 mb-2 text-xs leading-5 text-[var(--muted)]">
+              One line per commander action. Open a row for inputs, the full result, and any PIN decision. Records stay in this incident room.
             </p>
-            <div className="audit-pane scroll-pane fill-pane space-y-2 pb-2">
+            <div className="audit-pane scroll-pane fill-pane space-y-1.5 pb-2">
               {(snapshot?.tools ?? []).length === 0 && (
                 <p className="text-sm text-[var(--muted)]">No tools have run on this incident yet.</p>
               )}
               {(snapshot?.tools ?? []).map((tool) => {
-                const guardrail = guardrailByAction.get(tool.name);
+                const guardrail = guardrailFor(tool);
+                const args = formatArgs(tool.args);
                 return (
-                  <div key={tool.id} className="rounded-xl border border-[var(--line)] bg-[var(--panel-2)] px-3 py-2">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <span className="text-sm font-medium text-[var(--cyan)]">{toolLabel(tool.name)}</span>
-                      <span className={`text-xs ${tool.ok ? "text-emerald-300" : "text-red-300"}`}>
-                        {toolOutcome(tool.ok, tool.name)} · {tool.latencyMs} ms
-                      </span>
+                  <details key={tool.id} className="rounded-lg border border-[var(--line)] bg-[var(--panel-2)] px-3 py-1.5">
+                    <summary className="cursor-pointer list-none">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="truncate text-sm text-[var(--cyan)]">{toolLabel(tool.name)}</span>
+                        <span className={`shrink-0 text-xs ${tool.ok ? "text-emerald-300" : "text-red-300"}`}>
+                          {toolOutcome(tool.ok, tool.name)} · {tool.latencyMs} ms
+                        </span>
+                      </div>
+                      <p className="mt-0.5 truncate text-xs text-[var(--muted)]">{compactSummary(tool.summary)}</p>
+                    </summary>
+                    <div className="mt-2 space-y-1 border-t border-[var(--line)] pt-2 text-xs text-[var(--muted)]">
+                      <p>{tool.name} · {new Date(tool.ts).toLocaleTimeString()}</p>
+                      {args && <p className="wrap-anywhere">{args}</p>}
+                      <p className="wrap-anywhere text-sm">{tool.summary}</p>
+                      {guardrail && (
+                        <p className={guardrail.allowed ? "text-emerald-300" : "text-red-300"}>
+                          Guardrail {guardrail.allowed ? "allowed" : "rejected"}: {guardrail.detail}
+                        </p>
+                      )}
                     </div>
-                    <p className="mt-1 text-[11px] uppercase tracking-[0.14em] text-[var(--muted)]">
-                      {tool.name} · {new Date(tool.ts).toLocaleTimeString()}
-                    </p>
-                    <p className="mt-1 text-xs text-[var(--muted)] wrap-anywhere">{formatArgs(tool.args)}</p>
-                    <p className="mt-1 text-sm text-[var(--muted)] wrap-anywhere">{tool.summary}</p>
-                    {guardrail && (
-                      <p className={`mt-1 text-xs ${guardrail.allowed ? "text-emerald-300" : "text-red-300"}`}>
-                        Guardrail {guardrail.allowed ? "allowed" : "rejected"} this action: {guardrail.detail}
-                      </p>
-                    )}
-                  </div>
+                  </details>
                 );
               })}
             </div>
@@ -291,8 +350,8 @@ export default function App() {
             </div>
             <div className="space-y-2">
               {(snapshot?.cluster.pods ?? []).map((pod) => (
-                <div key={pod.name} className="flex items-center justify-between gap-2 rounded-lg border border-[var(--line)] px-3 py-2 text-xs">
-                  <span className="mono truncate">{pod.name}</span>
+                <div key={pod.name} className="pod-row rounded-lg border border-[var(--line)] px-3 py-2 text-xs">
+                  <span className="mono wrap-anywhere">{pod.name}</span>
                   <span className={pod.terminating ? "text-[var(--muted)]" : pod.ready ? "text-emerald-300" : "text-red-300"}>
                     {pod.terminating ? "Terminating" : pod.reason || pod.phase} · {pod.restarts} restarts
                   </span>
@@ -316,17 +375,17 @@ export default function App() {
           </div>
         </section>
 
-        <section className="war-col fill-pane min-w-0">
-          <div className="panel p-4">
-            <h2 className="mb-3 text-sm font-semibold uppercase tracking-[0.18em] text-[var(--muted)]">
+        <section className="war-col fill-pane min-w-0 span-full">
+          <div className="panel p-3">
+            <h2 className="mb-2 text-sm font-semibold uppercase tracking-[0.18em] text-[var(--muted)]">
               Safety Guardrail
             </h2>
-            <div className="rounded-xl border border-amber-400/30 bg-amber-500/10 p-4 text-center">
+            <div className="rounded-xl border border-amber-400/30 bg-amber-500/10 p-3 text-center">
               <div className="text-xs uppercase tracking-[0.2em] text-amber-200">Verbal confirmation PIN</div>
-              <div className="mono mt-2 text-3xl font-semibold tracking-[0.28em] text-amber-300 sm:text-4xl sm:tracking-[0.4em]">
+              <div className="mono mt-1 text-3xl font-semibold tracking-[0.28em] text-amber-300">
                 {snapshot?.pin ?? "----"}
               </div>
-              <p className="mt-2 text-xs text-[var(--muted)]">
+              <p className="mt-1 text-xs text-[var(--muted)]">
                 Rollback and scale stay blocked until the caller reads this PIN back.
               </p>
             </div>
@@ -348,7 +407,7 @@ export default function App() {
                 <div className="text-[11px] uppercase tracking-[0.16em] text-cyan-300">
                   War Room handoff recorded
                 </div>
-                <p className="mt-1">No human was paged or called. {snapshot.escalation.reason}</p>
+                <p className="mt-1">Notes saved for the on-call engineer. No person was paged.</p>
               </div>
             )}
             {snapshot?.postmortem && (
@@ -361,12 +420,12 @@ export default function App() {
             )}
           </div>
 
-          <div className="panel p-4">
-            <h2 className="mb-3 text-sm font-semibold uppercase tracking-[0.18em] text-[var(--muted)]">
+          <div className="panel p-3">
+            <h2 className="mb-2 text-sm font-semibold uppercase tracking-[0.18em] text-[var(--muted)]">
               ConversationRelay Simulator
             </h2>
-            <p className="mb-3 text-xs leading-5 text-[var(--muted)]">
-              Review the full voice loop without a phone. Connect, send a prompt, then barge in while the commander is speaking.
+            <p className="mb-2 text-xs leading-5 text-[var(--muted)]">
+              Review the voice loop without a phone. Scroll this column if the simulator sits below the fold.
             </p>
             <label className="sr-only" htmlFor="sim-prompt">
               Simulator prompt
@@ -396,69 +455,11 @@ export default function App() {
           </div>
         </section>
       </main>
-
-      <footer className="panel p-4">
-        <div className="flex flex-col gap-3 lg:flex-row lg:items-end lg:justify-between">
-          <div className="flex flex-wrap gap-2">
-            <button
-              type="button"
-              className="rounded-lg bg-red-500 px-4 py-2 text-sm font-semibold text-white disabled:opacity-50"
-              disabled={Boolean(busy)}
-              onClick={() => void run("inject", injectFault)}
-            >
-              {busy === "inject" ? "Injecting..." : "Inject SEV1 Fault"}
-            </button>
-            <button
-              type="button"
-              className="rounded-lg bg-emerald-400 px-4 py-2 text-sm font-semibold text-slate-950 disabled:opacity-50"
-              disabled={Boolean(busy)}
-              onClick={() => void run("reset", resetHealthy)}
-            >
-              {busy === "reset" ? "Resetting..." : "Reset Healthy"}
-            </button>
-          </div>
-          <div className="flex min-w-0 flex-1 flex-col gap-2 lg:max-w-xl">
-            <label htmlFor="outbound-phone" className="text-xs uppercase tracking-[0.16em] text-[var(--muted)]">
-              Trigger outbound call
-            </label>
-            <div className="flex flex-col gap-2 sm:flex-row">
-              <input
-                id="outbound-phone"
-                value={phone}
-                onChange={(event) => setPhone(event.target.value)}
-                placeholder="Judge phone number, E.164"
-                className="w-full flex-1 rounded-lg border border-[var(--line)] bg-black/30 px-3 py-2 text-sm outline-none"
-              />
-              <button
-                type="button"
-                className="rounded-lg bg-amber-400 px-4 py-2 text-sm font-semibold whitespace-nowrap text-slate-950 disabled:opacity-50"
-                disabled={Boolean(busy)}
-                onClick={() =>
-                  void run("call", async () => {
-                    const result = await triggerCall(phone);
-                    if (result.call && typeof result.call === "object" && "skipped" in result.call) {
-                      setNotice(String((result.call as { reason?: string }).reason ?? "Call skipped"));
-                    }
-                    return result;
-                  })
-                }
-              >
-                {busy === "call" ? "Calling..." : "Trigger Outbound Call"}
-              </button>
-            </div>
-            {(error || notice) && (
-              <p className="rounded-lg border border-amber-400/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-100 wrap-anywhere">
-                {error || notice}
-              </p>
-            )}
-            <p className="text-xs text-[var(--muted)]">
-              {twilioConfigured
-                ? "Live Twilio calling is active."
-                : "Outbound calls need Twilio credentials and a public URL. Local review can use the simulator instead."}
-            </p>
-          </div>
-        </div>
-      </footer>
+      <p className="px-1 text-xs text-[var(--muted)]">
+        {twilioConfigured
+          ? "Live Twilio calling is active."
+          : "Outbound calls need Twilio credentials and a public URL. Local review can use the simulator instead."}
+      </p>
     </div>
   );
 }

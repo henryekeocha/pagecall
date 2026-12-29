@@ -11,6 +11,7 @@ export interface ToolRuntime {
   defaultDeployment: string;
   callerPhone: string | null;
   lastCallerText?: string | null;
+  previousAgentText?: string | null;
   sendPostmortem: (summary: string) => Promise<{ summary: string; skipped?: boolean }>;
   onGuardrail: (event: Omit<GuardrailEvent, "id" | "ts">) => Promise<void> | void;
   onEscalate: (record: EscalationRecord) => Promise<void> | void;
@@ -83,7 +84,7 @@ export async function executeTool(
         const reason = redactInternalConfig(
           asString(args.reason, "Caller requested a human follow-up."),
         );
-        if (!callerAskedForHuman(runtime.lastCallerText)) {
+        if (!callerAskedForHuman(runtime.lastCallerText, runtime.previousAgentText)) {
           return {
             ok: false,
             summary:
@@ -105,7 +106,7 @@ export async function executeTool(
         await runtime.onEscalate(record);
         return {
           ok: true,
-          summary: `War Room handoff recorded. No human was paged or called. Reason: ${reason}`,
+          summary: `Handoff notes saved on the incident page for the on-call engineer. PageCall cannot page a person directly yet. Reason: ${reason}`,
           data: record,
         };
       }

@@ -91,7 +91,7 @@ describe("postmortem logging", () => {
     expect(result.ok).toBe(true);
     expect(recorded).not.toMatch(/POSTMORTEM_SMS_ENABLED/);
     expect(result.summary).not.toMatch(/POSTMORTEM_SMS_ENABLED/);
-    expect(result.summary).toMatch(/No human was paged or called/);
+    expect(result.summary).toMatch(/cannot page a person directly yet/);
   });
 
   it("refuses escalation when the caller did not clearly ask for a person", async () => {

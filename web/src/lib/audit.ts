@@ -21,8 +21,13 @@ export function toolOutcome(ok: boolean, name: string): string {
 
 export function formatArgs(args: Record<string, unknown>): string {
   const entries = Object.entries(args).filter(([, value]) => value !== undefined && value !== "");
-  if (entries.length === 0) return "No extra inputs";
+  if (entries.length === 0) return "";
   return entries
     .map(([key, value]) => `${key}: ${typeof value === "string" ? value : JSON.stringify(value)}`)
     .join(" · ");
+}
+
+export function compactSummary(summary: string): string {
+  const clipped = summary.replace(/\s+/g, " ").trim();
+  return clipped.length > 110 ? `${clipped.slice(0, 107)}...` : clipped;
 }

@@ -36,6 +36,8 @@ export class ConversationSession {
   private committedSpeech = "";
   private lastAck = "";
   private lastCallerText = "";
+  private lastAgentText = "";
+  private turnCount = 0;
 
   constructor(
     private readonly llm: LlmClient,
@@ -194,7 +196,11 @@ export class ConversationSession {
         if (signal.aborted) return;
         assistantText = "";
         pendingTools = [];
-        this.messages[0] = { role: "system", content: this.hooks.systemPrompt() };
+        if (this.messages[0]?.role === "system") {
+          this.messages[0] = { role: "system", content: this.hooks.systemPrompt() };
+        } else {
+          this.messages.unshift({ role: "system", content: this.hooks.systemPrompt() });
+        }
 
         for await (const event of this.llm.stream({ messages: this.messages, signal })) {
           if (signal.aborted) return;
@@ -213,7 +219,8 @@ export class ConversationSession {
 
         if (pendingTools.length > 0) {
           if (!assistantText.trim() && !acknowledged) {
-            await this.speakAck(acknowledgementFor(this.lastCallerText, pendingTools));
+            const ack = acknowledgementFor(this.lastCallerText, pendingTools, this.turnCount);
+            if (ack) await this.speakAck(ack);
             acknowledged = true;
           }
           this.messages.push({
@@ -228,7 +235,11 @@ export class ConversationSession {
             const result: ToolResult = await executeTool(
               call.name,
               call.arguments ?? {},
-              { ...runtime, lastCallerText: runtime.lastCallerText ?? this.lastCallerText },
+              {
+                ...runtime,
+                lastCallerText: runtime.lastCallerText ?? this.lastCallerText,
+                previousAgentText: runtime.previousAgentText ?? this.lastAgentText,
+              },
             );
             const summary = redactInternalConfig(result.summary);
             await this.hooks.onTool({
@@ -252,6 +263,8 @@ export class ConversationSession {
         this.hooks.sendRelay(textToken("", true));
         this.heard = spokenBody;
         this.committedSpeech = spokenBody;
+        this.lastAgentText = spokenBody;
+        this.turnCount += 1;
         this.messages.push({ role: "assistant", content: spokenBody });
         await this.hooks.onTranscript("agent", spokenBody);
         settled = true;

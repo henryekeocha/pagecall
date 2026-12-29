@@ -43,7 +43,8 @@ describe("speech sanitizer and postmortem prompt", () => {
     expect(prompt).toMatch(/log_postmortem/);
     expect(prompt).toMatch(/Do not mention text messages, SMS/);
     expect(prompt).toMatch(/do not suggest escalation/);
-    expect(prompt).toMatch(/Never say a human commander has taken the incident/);
+    expect(prompt).toMatch(/cannot page a person directly yet|Never say a human commander has taken the incident/);
+    expect(prompt).toMatch(/short natural goodbye/);
     expect(prompt).not.toMatch(/offer a short postmortem SMS/);
     expect(prompt).not.toMatch(/1234/);
     expect(prompt).toMatch(/Never use template labels/);

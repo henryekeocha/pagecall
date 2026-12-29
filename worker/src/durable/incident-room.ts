@@ -118,6 +118,7 @@ export class IncidentRoom extends DurableObject<Env> {
     this.setMeta("callClosedFor", "");
     this.setMeta("callerOutcomeKey", "");
     this.setMeta("lastCallerText", "");
+    this.setMeta("lastAgentText", "");
     this.session?.clearSpoken();
     this.ctx.storage.sql.exec("DELETE FROM transcripts");
     this.ctx.storage.sql.exec("DELETE FROM tools");
@@ -343,6 +344,7 @@ export class IncidentRoom extends DurableObject<Env> {
           return;
         }
         if (role === "caller") this.setMeta("lastCallerText", text);
+        if (role === "agent" && !extra?.partial) this.setMeta("lastAgentText", text);
         await this.addTranscript(role, text, extra?.interrupted);
       },
       onBargeIn: async (heard) => {
@@ -425,6 +427,7 @@ export class IncidentRoom extends DurableObject<Env> {
         defaultDeployment: this.config().k8sDeployment,
         callerPhone: emptyToNull(this.meta("callerPhone")),
         lastCallerText: this.meta("lastCallerText"),
+        previousAgentText: this.meta("lastAgentText"),
         sendPostmortem: async (summary) => this.sendPostmortem(summary),
         onGuardrail: async (event) => {
           const record: GuardrailEvent = {
