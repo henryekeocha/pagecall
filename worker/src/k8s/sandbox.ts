@@ -163,6 +163,7 @@ export function sandboxHealth(cluster: SandboxCluster): ClusterHealth {
     healthy: Boolean(current?.healthy) && ready === cluster.replicas,
     pods: cluster.pods,
     warningEvents: cluster.warningEvents,
+    terminatingPods: 0,
   };
   return { ...health, summary: summarizeHealth(health) };
 }

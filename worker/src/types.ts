@@ -82,6 +82,7 @@ export interface PodView {
   ready: boolean;
   restarts: number;
   reason?: string;
+  terminating?: boolean;
 }
 
 export interface ClusterHealth {
@@ -97,6 +98,7 @@ export interface ClusterHealth {
   pods: PodView[];
   warningEvents: string[];
   summary: string;
+  terminatingPods?: number;
 }
 
 export interface DeployRevision {

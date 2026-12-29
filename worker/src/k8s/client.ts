@@ -3,9 +3,11 @@ import { resolveFetch, type FetchImpl } from "../fetch";
 import type { ClusterHealth, DeployHistory, DeployRevision } from "../types";
 import {
   containerImage,
+  currentReplicaSet,
   ownedByDeployment,
   podView,
   replicaRevision,
+  selectCurrentPods,
   summarizeDeploys,
   summarizeHealth,
   summarizeLogs,
@@ -114,14 +116,18 @@ export class K8sClient implements ClusterClient {
 
   async getHealth(deployment?: string): Promise<ClusterHealth> {
     const name = this.deployName(deployment);
-    const [dep, pods, events] = await Promise.all([
+    const [dep, pods, events, replicaSets] = await Promise.all([
       this.getDeployment(name),
       this.listPods(name),
       this.listEvents(),
+      this.listReplicaSets(),
     ]);
-    const views = pods.map(podView);
+    const replicaSet = currentReplicaSet(dep, replicaSets);
+    const selected = selectCurrentPods(pods, replicaSet);
+    const views = selected.current.map(podView);
+    const terminatingViews = selected.terminating.map(podView);
     const desired = dep.spec?.replicas ?? 0;
-    const ready = dep.status?.readyReplicas ?? views.filter((pod) => pod.ready).length;
+    const ready = views.filter((pod) => pod.ready).length;
     const health: Omit<ClusterHealth, "summary"> = {
       mode: "live",
       namespace: this.ns(),
@@ -131,9 +137,18 @@ export class K8sClient implements ClusterClient {
       availableReplicas: dep.status?.availableReplicas ?? ready,
       revision: replicaRevision(dep.metadata),
       image: containerImage(dep.spec?.template),
-      healthy: desired > 0 && ready === desired && views.every((pod) => pod.ready),
-      pods: views,
-      warningEvents: warningEventLines(events, name),
+      healthy:
+        desired > 0 &&
+        ready === desired &&
+        views.length >= desired &&
+        views.every((pod) => pod.ready),
+      pods: [...views, ...terminatingViews],
+      warningEvents: warningEventLines(
+        events,
+        name,
+        views.map((pod) => pod.name),
+      ),
+      terminatingPods: terminatingViews.length,
     };
     return { ...health, summary: summarizeHealth(health) };
   }
@@ -165,29 +180,37 @@ export class K8sClient implements ClusterClient {
   }
 
   async readErrorLogs(deployment?: string): Promise<{ summary: string; lines: string[] }> {
-    const pods = await this.listPods(deployment);
-    const unhealthy = pods.filter((pod) => {
+    const name = this.deployName(deployment);
+    const [pods, replicaSets, dep] = await Promise.all([
+      this.listPods(name),
+      this.listReplicaSets(),
+      this.getDeployment(name),
+    ]);
+    const selected = selectCurrentPods(pods, currentReplicaSet(dep, replicaSets));
+    const pool = selected.current.length ? selected.current : pods;
+    const unhealthy = pool.filter((pod) => {
       const view = podView(pod);
       return !view.ready || view.restarts > 0 || view.phase !== "Running";
     });
-    const targets = (unhealthy.length ? unhealthy : pods).slice(0, 3);
-    const lines: string[] = [];
-    for (const pod of targets) {
-      const name = pod.metadata?.name;
-      if (!name) continue;
-      try {
-        const log = await this.readPodLog(name);
-        for (const line of log.split("\n")) {
-          if (/error|fatal|panic|fail|exception|crash/i.test(line)) {
-            lines.push(`${name}: ${line.trim()}`);
-          }
+    const targets = (unhealthy.length ? unhealthy : pool).slice(0, 3);
+    const chunks = await Promise.all(
+      targets.map(async (pod) => {
+        const podName = pod.metadata?.name;
+        if (!podName) return [] as string[];
+        try {
+          const log = await this.readPodLog(podName);
+          return log
+            .split("\n")
+            .filter((line) => /error|fatal|panic|fail|exception|crash/i.test(line))
+            .map((line) => `${podName}: ${line.trim()}`);
+        } catch (error) {
+          return [
+            `${podName}: unable to read logs (${error instanceof Error ? error.message : "unknown error"})`,
+          ];
         }
-      } catch (error) {
-        lines.push(
-          `${name}: unable to read logs (${error instanceof Error ? error.message : "unknown error"})`,
-        );
-      }
-    }
+      }),
+    );
+    const lines = chunks.flat();
     return { summary: summarizeLogs(lines), lines: lines.slice(0, 20) };
   }
 
@@ -341,6 +364,9 @@ export class K8sClient implements ClusterClient {
                 readinessProbe: {
                   httpGet: { path: "/", port: 80 },
                   periodSeconds: 5,
+                  timeoutSeconds: 3,
+                  failureThreshold: 3,
+                  initialDelaySeconds: 2,
                 },
               },
             ],

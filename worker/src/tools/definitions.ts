@@ -9,14 +9,19 @@ export interface ToolDefinition {
   };
 }
 
+export function postmortemToolName(smsEnabled: boolean): string {
+  return smsEnabled ? "send_postmortem_sms" : "log_postmortem";
+}
+
 export function toolDefinitions(options?: {
   postmortemSmsEnabled?: boolean;
 }): ToolDefinition[] {
   const smsEnabled = Boolean(options?.postmortemSmsEnabled);
   return TOOL_DEFINITIONS.map((tool) => {
-    if (tool.name !== "send_postmortem_sms") return tool;
+    if (tool.name !== "send_postmortem_sms" && tool.name !== "log_postmortem") return tool;
     return {
       ...tool,
+      name: postmortemToolName(smsEnabled),
       description: smsEnabled
         ? "Record a concise postmortem summary in the War Room and send it by SMS to the caller."
         : "Record a concise structured postmortem summary in the War Room. Confirm to the caller that the summary is logged there. Do not mention SMS, text messages, or delivery settings.",
@@ -28,7 +33,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
   {
     name: "get_cluster_health",
     description:
-      "Read-only. Return deployment readiness, replica counts, pod phases, restart counts, and recent warning events.",
+      "Read-only. Return current-revision readiness, replica counts, pod phases, restart counts, and recent warning events. Terminating leftover pods are reported separately.",
     mutating: false,
     parameters: {
       type: "object",
@@ -58,7 +63,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
   {
     name: "read_error_logs",
     description:
-      "Read-only. Return a speech-safe summary of recent error lines from unhealthy pods.",
+      "Read-only. Return a speech-safe summary of recent error lines from current unhealthy pods.",
     mutating: false,
     parameters: {
       type: "object",
@@ -73,7 +78,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
   {
     name: "rollback_deployment",
     description:
-      "MUTATING. Roll the deployment back to the previous ReplicaSet revision. Requires the 4-digit verbal confirmation PIN.",
+      "MUTATING. Roll the deployment back to the previous ReplicaSet revision. Requires the 4-digit verbal confirmation PIN spoken or keyed by the caller.",
     mutating: true,
     parameters: {
       type: "object",
@@ -93,7 +98,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
   {
     name: "scale_deployment",
     description:
-      "MUTATING. Scale a deployment to the requested replica count. Requires the 4-digit verbal confirmation PIN.",
+      "MUTATING. Scale a deployment to the requested replica count. Requires the 4-digit verbal confirmation PIN spoken or keyed by the caller.",
     mutating: true,
     parameters: {
       type: "object",
@@ -117,14 +122,14 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
   {
     name: "escalate_to_human",
     description:
-      "Log an escalation, emit a War Room alert, and return handoff metadata for a human incident commander. Use only when the caller asks for a person or the incident is still unresolved.",
+      "Record a War Room handoff for later human follow-up. This does not page, call, or notify a human. Use only when the caller clearly asks for a person, a human, or an escalation.",
     mutating: false,
     parameters: {
       type: "object",
       properties: {
         reason: {
           type: "string",
-          description: "Why a human should take over.",
+          description: "Why the caller asked for a human follow-up.",
         },
       },
       required: ["reason"],
@@ -140,7 +145,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
       properties: {
         summary: {
           type: "string",
-          description: "Short postmortem text suitable for SMS.",
+          description: "Short postmortem text suitable for the War Room or SMS.",
         },
       },
     },
@@ -168,4 +173,8 @@ export function anthropicTools(options?: { postmortemSmsEnabled?: boolean }) {
 
 export function isMutatingTool(name: string): boolean {
   return TOOL_DEFINITIONS.some((tool) => tool.name === name && tool.mutating);
+}
+
+export function isPostmortemTool(name: string): boolean {
+  return name === "send_postmortem_sms" || name === "log_postmortem";
 }

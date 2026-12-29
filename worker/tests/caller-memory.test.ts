@@ -27,6 +27,20 @@ describe("caller memory across callbacks", () => {
     expect(context).toMatch(/calling|contacted|Previous outcome/i);
   });
 
+  it("does not repeat a raw websocket close reason as the previous outcome", () => {
+    const store = new MemoryCallerStore();
+    store.record("+15555550199", {
+      incidentId: "INC-CLOSE",
+      startedAt: 1,
+      endedAt: 2,
+      service: "checkout-api",
+      summary: "checkout-api is healthy",
+      outcome: "Closing websocket session",
+    });
+    expect(formatCallerContext(store.get("+15555550199"))).toContain("Previous outcome: call ended");
+    expect(formatCallerContext(store.get("+15555550199"))).not.toContain("Closing websocket session");
+  });
+
   it("keeps caller histories isolated per phone number", () => {
     const store = new MemoryCallerStore();
     store.record("+15555550100", {

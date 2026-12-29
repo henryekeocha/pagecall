@@ -80,6 +80,7 @@ describe("postmortem logging", () => {
         cluster,
         defaultDeployment: "checkout-api",
         callerPhone: "+15555550100",
+        lastCallerText: "Please escalate this to a person.",
         sendPostmortem: async () => ({ summary: "logged", skipped: true }),
         onGuardrail: () => undefined,
         onEscalate: (record) => {
@@ -90,5 +91,51 @@ describe("postmortem logging", () => {
     expect(result.ok).toBe(true);
     expect(recorded).not.toMatch(/POSTMORTEM_SMS_ENABLED/);
     expect(result.summary).not.toMatch(/POSTMORTEM_SMS_ENABLED/);
+    expect(result.summary).toMatch(/No human was paged or called/);
+  });
+
+  it("refuses escalation when the caller did not clearly ask for a person", async () => {
+    const store = new MemorySandboxStore(createHealthySandbox());
+    const cluster = new SandboxK8sClient(store);
+    let escalated = false;
+    const result = await executeTool(
+      "escalate_to_human",
+      { reason: "Follow-up items remain." },
+      {
+        pin: "4821",
+        cluster,
+        defaultDeployment: "checkout-api",
+        callerPhone: "+15555550100",
+        lastCallerText: "Yes, please recheck health.",
+        sendPostmortem: async () => ({ summary: "logged", skipped: true }),
+        onGuardrail: () => undefined,
+        onEscalate: () => {
+          escalated = true;
+        },
+      },
+    );
+    expect(result.ok).toBe(false);
+    expect(escalated).toBe(false);
+    expect(result.summary).toMatch(/No human has been notified/);
+  });
+
+  it("accepts log_postmortem as the War Room logging tool", async () => {
+    const store = new MemorySandboxStore(createHealthySandbox());
+    const cluster = new SandboxK8sClient(store);
+    const result = await executeTool(
+      "log_postmortem",
+      { summary: "checkout-api recovered after rollback." },
+      {
+        pin: "4821",
+        cluster,
+        defaultDeployment: "checkout-api",
+        callerPhone: "+15555550100",
+        sendPostmortem: async () => ({ summary: "Postmortem summary logged in the War Room.", skipped: true }),
+        onGuardrail: () => undefined,
+        onEscalate: () => undefined,
+      },
+    );
+    expect(result.ok).toBe(true);
+    expect(result.summary).toBe("Postmortem summary logged in the War Room.");
   });
 });

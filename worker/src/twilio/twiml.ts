@@ -1,5 +1,36 @@
 import type { AppConfig } from "../config";
 
+export const CONVERSATION_HINTS = [
+  "checkout-api",
+  "checkout API",
+  "CrashLoop",
+  "CrashLoopBackOff",
+  "crash looping",
+  "rollback",
+  "roll back",
+  "replicas",
+  "revision",
+  "Kubernetes",
+  "confirmation PIN",
+  "War Room",
+  "SEV1",
+  "postmortem",
+  "cut to the chase",
+  "DSN",
+  "nginx",
+  "busybox",
+  "zero",
+  "one",
+  "two",
+  "three",
+  "four",
+  "five",
+  "six",
+  "seven",
+  "eight",
+  "nine",
+].join(",");
+
 function xmlEscape(value: string): string {
   return value
     .replaceAll("&", "&amp;")
@@ -30,8 +61,13 @@ export function buildConversationRelayTwiml(options: {
     `interruptSensitivity="medium"`,
     `dtmfDetection="true"`,
     `language="en-US"`,
-    `hints="checkout-api,rollback,replicas,CrashLoopBackOff,confirmation PIN,SEV1"`,
+    `transcriptionProvider="Deepgram"`,
+    `speechModel="flux"`,
+    `eotThreshold="0.75"`,
+    `speechTimeout="3500"`,
+    `hints="${xmlEscape(CONVERSATION_HINTS)}"`,
     `ignoreBackchannel="true"`,
+    `echoPromptFiltering="true"`,
     `applicationReconnect="true"`,
   ];
   if (config.ttsProvider) attrs.push(`ttsProvider="${xmlEscape(config.ttsProvider)}"`);

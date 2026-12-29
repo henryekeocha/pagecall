@@ -82,6 +82,9 @@ describe("Kubernetes API client", () => {
           ],
         });
       }
+      if (url.endsWith("/replicasets")) {
+        return jsonResponse({ items: [] });
+      }
       if (url.endsWith("/events")) {
         return jsonResponse({
           items: [

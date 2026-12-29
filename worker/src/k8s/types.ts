@@ -3,6 +3,7 @@ export interface K8sObjectMeta {
   namespace?: string;
   uid?: string;
   creationTimestamp?: string;
+  deletionTimestamp?: string;
   labels?: Record<string, string>;
   annotations?: Record<string, string>;
   ownerReferences?: Array<{ kind?: string; name?: string; uid?: string }>;

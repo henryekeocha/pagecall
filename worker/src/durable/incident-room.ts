@@ -114,6 +114,11 @@ export class IncidentRoom extends DurableObject<Env> {
     this.setMeta("callStartedAt", "");
     this.setMeta("escalation", "");
     this.setMeta("postmortem", "");
+    this.setMeta("seenUnhealthy", payload.injectFault ? "false" : "");
+    this.setMeta("callClosedFor", "");
+    this.setMeta("callerOutcomeKey", "");
+    this.setMeta("lastCallerText", "");
+    this.session?.clearSpoken();
     this.ctx.storage.sql.exec("DELETE FROM transcripts");
     this.ctx.storage.sql.exec("DELETE FROM tools");
     this.ctx.storage.sql.exec("DELETE FROM guardrails");
@@ -133,7 +138,15 @@ export class IncidentRoom extends DurableObject<Env> {
     const startedAt = numberOrNull(this.meta("startedAt"));
     const recoveredAt = numberOrNull(this.meta("recoveredAt"));
     let status = (this.meta("status") as IncidentStatus | null) ?? "idle";
-    if (cluster.healthy && (status === "investigating" || status === "mitigating")) {
+    if (!cluster.healthy && (status === "investigating" || status === "mitigating" || status === "idle")) {
+      this.setMeta("seenUnhealthy", "true");
+    }
+    const seenUnhealthy = this.meta("seenUnhealthy") === "true";
+    if (
+      cluster.healthy &&
+      seenUnhealthy &&
+      (status === "investigating" || status === "mitigating")
+    ) {
       status = "recovered";
       this.setMeta("status", "recovered");
       if (!recoveredAt) this.setMeta("recoveredAt", String(Date.now()));
@@ -161,13 +174,15 @@ export class IncidentRoom extends DurableObject<Env> {
       deploys,
       escalation: parseJson<EscalationRecord>(this.meta("escalation")),
       postmortem: parseJson<PostmortemRecord>(this.meta("postmortem")),
-      spokenPreview: this.session?.spokenText ?? "",
+      spokenPreview:
+        this.meta("callActive") === "true" ? (this.session?.spokenText ?? "") : "",
     };
   }
 
   async markInvestigating(reason: string): Promise<void> {
     this.setMeta("status", "investigating");
     this.setMeta("recoveredAt", "");
+    this.setMeta("seenUnhealthy", "false");
     if (!this.meta("startedAt")) this.setMeta("startedAt", String(Date.now()));
     await this.addTranscript("system", reason);
     this.broadcast({ type: "status", payload: await this.getSnapshot() });
@@ -182,7 +197,11 @@ export class IncidentRoom extends DurableObject<Env> {
   }
 
   async closeCall(reason: string): Promise<void> {
+    const callSid = this.meta("callSid") || "unknown";
+    const alreadyClosed =
+      this.meta("callActive") !== "true" && this.meta("callClosedFor") === callSid;
     this.session?.abortInFlight(reason);
+    this.session?.clearSpoken();
     this.setMeta("callActive", "false");
     if (this.callSocket) {
       try {
@@ -192,8 +211,13 @@ export class IncidentRoom extends DurableObject<Env> {
       }
       this.callSocket = null;
     }
-    await this.addTranscript("system", `Call closed: ${reason}`);
-    await this.persistCallerOutcome(reason);
+    if (alreadyClosed) {
+      this.broadcast({ type: "status", payload: await this.getSnapshot() });
+      return;
+    }
+    this.setMeta("callClosedFor", callSid);
+    await this.addTranscript("system", `Call closed: ${humanCloseReason(reason)}`);
+    await this.persistCallerOutcome(humanCloseReason(reason));
     this.broadcast({ type: "status", payload: await this.getSnapshot() });
   }
 
@@ -257,9 +281,13 @@ export class IncidentRoom extends DurableObject<Env> {
     const attachment = ws.deserializeAttachment() as SocketAttachment | null;
     if (attachment?.role === "call" || attachment?.role === "sim") {
       this.session?.abortInFlight("socket-close");
+      this.session?.clearSpoken();
+      const wasActive = this.meta("callActive") === "true";
       this.setMeta("callActive", "false");
       this.callSocket = null;
-      await this.persistCallerOutcome(reason || "socket closed");
+      if (wasActive) {
+        await this.persistCallerOutcome("call ended");
+      }
     }
     if (code >= 1000 && code < 5000 && ![1004, 1005, 1006, 1015].includes(code)) {
       ws.close(code, reason);
@@ -278,8 +306,9 @@ export class IncidentRoom extends DurableObject<Env> {
     const llm = createLlmClient(config);
     this.session = new ConversationSession(llm, {
       sendRelay: (payload) => {
+        const socket = this.callSocket ?? ws;
         try {
-          ws.send(JSON.stringify(payload));
+          socket.send(JSON.stringify(payload));
         } catch {
           // Call socket closed mid-turn.
         }
@@ -313,6 +342,7 @@ export class IncidentRoom extends DurableObject<Env> {
           });
           return;
         }
+        if (role === "caller") this.setMeta("lastCallerText", text);
         await this.addTranscript(role, text, extra?.interrupted);
       },
       onBargeIn: async (heard) => {
@@ -348,17 +378,23 @@ export class IncidentRoom extends DurableObject<Env> {
         this.broadcast({ type: "cluster", payload: await this.getSnapshot() });
       },
       onSetup: async (message) => {
+        const reconnect = message.connectionType === "reconnect";
         this.setMeta("callActive", "true");
         this.setMeta("callSid", message.callSid ?? "");
         this.setMeta("callerPhone", message.from ?? "");
-        this.setMeta("callStartedAt", String(Date.now()));
+        if (!this.meta("callStartedAt")) this.setMeta("callStartedAt", String(Date.now()));
+        this.setMeta("callClosedFor", "");
         if (this.meta("status") === "idle") this.setMeta("status", "investigating");
         await this.ctx.storage.setAlarm(Date.now() + config.maxCallDurationSec * 1000);
-        await this.addTranscript(
-          "system",
-          `Call connected from ${message.from ?? "unknown caller"}.`,
-        );
-        if (message.from) {
+        if (!reconnect) {
+          await this.addTranscript(
+            "system",
+            `Call connected from ${message.from ?? "unknown caller"}.`,
+          );
+        } else {
+          await this.addTranscript("system", "Call reconnected.");
+        }
+        if (message.from && !reconnect) {
           const memory = this.env.CALLER_MEMORY.get(
             this.env.CALLER_MEMORY.idFromName(message.from),
           ) as DurableObjectStub<CallerMemory>;
@@ -388,6 +424,7 @@ export class IncidentRoom extends DurableObject<Env> {
         },
         defaultDeployment: this.config().k8sDeployment,
         callerPhone: emptyToNull(this.meta("callerPhone")),
+        lastCallerText: this.meta("lastCallerText"),
         sendPostmortem: async (summary) => this.sendPostmortem(summary),
         onGuardrail: async (event) => {
           const record: GuardrailEvent = {
@@ -423,7 +460,6 @@ export class IncidentRoom extends DurableObject<Env> {
         buildSystemPrompt({
           incidentId: this.meta("incidentId") ?? "unknown",
           service: this.meta("service") ?? this.config().k8sDeployment,
-          pinHint: this.meta("pin") ?? "unknown",
           callerContext: this.readTranscripts()
             .filter((turn) => turn.role === "system")
             .map((turn) => turn.text)
@@ -487,13 +523,15 @@ export class IncidentRoom extends DurableObject<Env> {
       this.env.CALLER_MEMORY.idFromName(phone),
     ) as DurableObjectStub<CallerMemory>;
     const snapshot = await this.getSnapshot();
+    const key = `${incidentId}:${this.meta("callSid") || "none"}:${snapshot.status}`;
+    this.setMeta("callerOutcomeKey", key);
     await memory.recordIncident({
       incidentId,
       startedAt: snapshot.startedAt ?? Date.now(),
       endedAt: Date.now(),
       service: snapshot.service,
       summary: snapshot.cluster.summary,
-      outcome: snapshot.status === "recovered" ? "recovered" : outcome,
+      outcome: humanOutcome(snapshot.status, outcome),
     });
   }
 
@@ -604,6 +642,20 @@ function numberOrNull(value: string | null): number | null {
 
 function emptyToNull(value: string | null): string | null {
   return value ? value : null;
+}
+
+function humanCloseReason(reason: string): string {
+  if (/twilio status completed/i.test(reason)) return "call completed";
+  if (/twilio status/i.test(reason)) return reason.replace(/^twilio status /i, "call ");
+  if (/websocket|socket/i.test(reason)) return "call ended";
+  return reason;
+}
+
+function humanOutcome(status: string, outcome: string): string {
+  if (status === "recovered") return "recovered";
+  if (status === "escalated") return "handoff recorded in the War Room";
+  if (/websocket|socket|twilio status/i.test(outcome)) return "call ended";
+  return outcome || "call ended";
 }
 
 function parseJson<T>(value: string | null): T | null {

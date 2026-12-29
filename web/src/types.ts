@@ -46,6 +46,7 @@ export interface PodView {
   ready: boolean;
   restarts: number;
   reason?: string;
+  terminating?: boolean;
 }
 
 export interface ClusterHealth {
@@ -61,6 +62,7 @@ export interface ClusterHealth {
   pods: PodView[];
   warningEvents: string[];
   summary: string;
+  terminatingPods?: number;
 }
 
 export interface DeployRevision {
@@ -92,7 +94,7 @@ export interface IncidentSnapshot {
   guardrails: GuardrailEvent[];
   cluster: ClusterHealth;
   deploys: { deployment: string; revisions: DeployRevision[]; summary: string };
-  escalation: { ts: number; reason: string } | null;
+  escalation: { ts: number; reason: string; handoff?: Record<string, unknown> } | null;
   postmortem: PostmortemRecord | null;
   spokenPreview: string;
 }

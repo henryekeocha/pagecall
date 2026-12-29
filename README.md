@@ -110,7 +110,9 @@ The Vitest suite covers ConversationRelay parsing and barge-in abort, streamed s
 
 TwiML returned by `/twilio/inbound`:
 
-- `interruptible="true"` for barge-in
+- Deepgram Flux transcription with a 3500 ms speech timeout ceiling and a 0.75 end-of-turn threshold
+- hints for checkout-api, CrashLoopBackOff, rollback, Kubernetes terms, and spoken PIN digits
+- `interruptible="true"` for barge-in, with backchannel and echo filtering so short acknowledgements do not steal the turn
 - DTMF detection so the PIN can be keyed in
 - a short welcome greeting
 - `applicationReconnect="true"`
@@ -165,6 +167,8 @@ A single-node k3s VM can be prepared with the OpenTofu module in [`infra/`](infr
 - `k8s/rbac.yaml`
 - `k8s/checkout-api-v1.yaml`
 
+If a live cluster was created earlier, re-apply `k8s/checkout-api-v1.yaml` so the readiness probe uses a 3 second timeout. That does not require reprovisioning the VM. The Worker reset path also writes the same probe settings.
+
 `fault-inject.sh` applies `k8s/checkout-api-v2-broken.yaml`, which starts a bad rollout. Pods crash because `CHECKOUT_DB_DSN` is missing.
 
 Point the Worker at the cluster:
@@ -191,8 +195,8 @@ Live rollback patches the Deployment pod template to the previous ReplicaSet rev
 | `read_error_logs` | no | Speech-safe summary of recent error lines |
 | `rollback_deployment` | yes, PIN | Restore the previous ReplicaSet template |
 | `scale_deployment` | yes, PIN | Change replica count |
-| `escalate_to_human` | no | War Room alert and handoff metadata |
-| `send_postmortem_sms` | no | Logs the summary in the War Room; also sends Twilio SMS when enabled |
+| `escalate_to_human` | no | Records a War Room handoff after a clear caller request. No human is paged or called. |
+| `log_postmortem` / `send_postmortem_sms` | no | Logs the summary in the War Room. The SMS tool name is used only when `POSTMORTEM_SMS_ENABLED=true`. |
 
 Caller memory is keyed by phone number. A callback about `checkout-api` loads the previous incident summary before the commander speaks.
 

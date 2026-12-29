@@ -47,7 +47,7 @@ export class DemoSreClient implements LlmClient {
       return;
     }
 
-    if (/human|person|escalate|on[- ]call lead/.test(user)) {
+    if (/human|escalate|on[- ]call lead|a person|real person/.test(user)) {
       yield {
         type: "tool_calls",
         calls: [
@@ -68,7 +68,7 @@ export class DemoSreClient implements LlmClient {
         calls: [
           {
             id: "demo-sms",
-            name: "send_postmortem_sms",
+            name: "log_postmortem",
             arguments: {
               summary:
                 "SEV1 checkout-api recovered after rollback of the bad v2 rollout.",
@@ -181,9 +181,9 @@ function replyAfterTool(name: string, content: string, pin: string | null): stri
     return "Scale request accepted. I am watching replica counts now.";
   }
   if (name === "escalate_to_human") {
-    return "I have escalated to a human incident commander and posted the handoff in the War Room.";
+    return "I recorded a handoff in the War Room. No human was paged or called.";
   }
-  if (name === "send_postmortem_sms") {
+  if (name === "send_postmortem_sms" || name === "log_postmortem") {
     if (/SMS sent/i.test(content)) {
       return "I sent the postmortem SMS and logged the summary in the War Room.";
     }

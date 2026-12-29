@@ -124,6 +124,64 @@ describe("ConversationRelay protocol", () => {
     expect(twiml).toContain('interruptible="true"');
     expect(twiml).toContain('url="wss://commander.example.workers.dev/ws/call/INC-1"');
     expect(twiml).toContain("welcomeGreeting=");
+    expect(twiml).toContain('transcriptionProvider="Deepgram"');
+    expect(twiml).toContain('speechModel="flux"');
+    expect(twiml).toContain('speechTimeout="3500"');
+    expect(twiml).toContain("checkout-api");
+    expect(twiml).toContain("CrashLoopBackOff");
+    expect(twiml).toContain("cut to the chase");
+    expect(twiml).toContain('echoPromptFiltering="true"');
+  });
+
+  it("acknowledges before silent tool calls and keeps sentence spacing", async () => {
+    class ToolThenSpeak implements LlmClient {
+      readonly provider = "demo" as const;
+      hop = 0;
+      async *stream(_request: LlmStreamRequest): AsyncIterable<LlmStreamEvent> {
+        this.hop += 1;
+        if (this.hop === 1) {
+          yield {
+            type: "tool_calls",
+            calls: [{ id: "t1", name: "get_cluster_health", arguments: {} }],
+          };
+          yield { type: "done" };
+          return;
+        }
+        yield { type: "token", token: "Checkout API is healthy." };
+        yield { type: "done" };
+      }
+    }
+    const sent: unknown[] = [];
+    const session = new ConversationSession(new ToolThenSpeak(), hooks(sent));
+    await session.handle({
+      type: "prompt",
+      voicePrompt: "What is the status of checkout-api?",
+      last: true,
+    });
+    expect(spokenRelayText(sent)).toMatch(/Okay, I'll check/);
+    expect(spokenRelayText(sent)).toMatch(/Checkout API is healthy/);
+  });
+
+  it("does not duplicate a completed agent turn when barge-in arrives after speech", async () => {
+    const transcripts: Array<{ text: string; interrupted?: boolean }> = [];
+    const sent: unknown[] = [];
+    const session = new ConversationSession(new ScriptedSpeechClient(["Checkout API is healthy."]), {
+      ...hooks(sent),
+      onTranscript: (_role, text, extra) => {
+        transcripts.push({ text, interrupted: extra?.interrupted });
+      },
+    });
+    await session.handle({
+      type: "prompt",
+      voicePrompt: "status",
+      last: true,
+    });
+    await session.handle({
+      type: "interrupt",
+      utteranceUntilInterrupt: "Checkout API is healthy.",
+      durationUntilInterruptMs: 120,
+    });
+    expect(transcripts.filter((turn) => turn.interrupted)).toHaveLength(0);
   });
 
   it("aborts an in-flight LLM stream on barge-in and records what the caller heard", async () => {
@@ -188,6 +246,20 @@ describe("ConversationRelay protocol", () => {
     expect(sanitizeSpeechDelta(" 3.")).toBe(" 3.");
     expect(sanitizeSpeechDelta("0 o")).toBe("0 o");
     expect(sanitizeSpeechDelta("f 3.")).toBe("f 3.");
+  });
+
+  it("restores a missing space after a spoken sentence boundary", async () => {
+    const sent: unknown[] = [];
+    const session = new ConversationSession(
+      new ScriptedSpeechClient(["The rollback is the safer fix.", "A rollback needs the PIN."]),
+      hooks(sent),
+    );
+    await session.handle({
+      type: "prompt",
+      voicePrompt: "What next?",
+      last: true,
+    });
+    expect(spokenRelayText(sent)).toBe("The rollback is the safer fix. A rollback needs the PIN.");
   });
 
   it("speaks CHECKOUT_DB_DSN as separate words instead of a smashed identifier", async () => {

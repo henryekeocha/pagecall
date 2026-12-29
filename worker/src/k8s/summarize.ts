@@ -11,30 +11,87 @@ export function containerImage(template?: {
   return template?.spec?.containers?.[0]?.image ?? "unknown";
 }
 
+export function isTerminatingPod(pod: K8sPod): boolean {
+  return Boolean(pod.metadata?.deletionTimestamp);
+}
+
+export function isFinishedPod(pod: K8sPod): boolean {
+  const phase = pod.status?.phase;
+  return phase === "Succeeded" || phase === "Failed";
+}
+
 export function podView(pod: K8sPod): PodView {
   const status = pod.status?.containerStatuses?.[0];
   const waiting = status?.state?.waiting?.reason;
   const terminated = status?.state?.terminated?.reason;
+  const terminating = isTerminatingPod(pod);
   return {
     name: pod.metadata?.name ?? "unknown",
     phase: pod.status?.phase ?? "Unknown",
-    ready: Boolean(status?.ready),
+    ready: Boolean(status?.ready) && !terminating,
     restarts: status?.restartCount ?? 0,
-    reason: waiting || terminated,
+    reason: terminating ? "Terminating" : waiting || terminated,
+    terminating,
+  };
+}
+
+export function currentReplicaSet(
+  deployment: K8sDeployment,
+  replicaSets: K8sReplicaSet[],
+): K8sReplicaSet | null {
+  const revision = replicaRevision(deployment.metadata);
+  const owned = replicaSets.filter((rs) => ownedByDeployment(rs, deployment));
+  return (
+    owned.find((rs) => replicaRevision(rs.metadata) === revision) ??
+    owned.sort((a, b) => Number(replicaRevision(b.metadata)) - Number(replicaRevision(a.metadata)))[0] ??
+    null
+  );
+}
+
+export function podBelongsToReplicaSet(pod: K8sPod, replicaSet: K8sReplicaSet | null): boolean {
+  if (!replicaSet) return true;
+  const rsName = replicaSet.metadata?.name;
+  const rsUid = replicaSet.metadata?.uid;
+  const hash = replicaSet.metadata?.labels?.["pod-template-hash"];
+  if (
+    pod.metadata?.ownerReferences?.some(
+      (owner) => owner.uid === rsUid || (owner.kind === "ReplicaSet" && owner.name === rsName),
+    )
+  ) {
+    return true;
+  }
+  return Boolean(hash && pod.metadata?.labels?.["pod-template-hash"] === hash);
+}
+
+export function selectCurrentPods(
+  pods: K8sPod[],
+  replicaSet: K8sReplicaSet | null,
+): { current: K8sPod[]; terminating: K8sPod[] } {
+  const terminating = pods.filter((pod) => isTerminatingPod(pod) || isFinishedPod(pod));
+  const live = pods.filter((pod) => !isTerminatingPod(pod) && !isFinishedPod(pod));
+  const current = replicaSet ? live.filter((pod) => podBelongsToReplicaSet(pod, replicaSet)) : live;
+  return {
+    current: current.length > 0 ? current : live,
+    terminating,
   };
 }
 
 export function summarizeHealth(health: Omit<ClusterHealth, "summary">): string {
   if (health.healthy) {
-    return `${health.deployment} is healthy in ${health.namespace}. ${health.readyReplicas} of ${health.desiredReplicas} replicas are ready on revision ${health.revision}.`;
+    const leftover =
+      (health.terminatingPods ?? 0) > 0
+        ? ` ${health.terminatingPods} older pod${health.terminatingPods === 1 ? " is" : "s are"} still shutting down.`
+        : "";
+    return `${health.deployment} is healthy in ${health.namespace}. ${health.readyReplicas} of ${health.desiredReplicas} replicas are ready on revision ${health.revision}.${leftover}`;
   }
-  const crashing = health.pods.filter(
+  const currentPods = health.pods.filter((pod) => !pod.terminating);
+  const crashing = currentPods.filter(
     (pod) => pod.reason === "CrashLoopBackOff" || pod.restarts > 0 || !pod.ready,
   );
-  const restartTotal = health.pods.reduce((sum, pod) => sum + pod.restarts, 0);
+  const restartTotal = currentPods.reduce((sum, pod) => sum + pod.restarts, 0);
   const failing =
     crashing.length === 1 ? "1 pod is failing" : `${crashing.length} pods are failing`;
-  return `${health.deployment} is unhealthy. ${health.readyReplicas} of ${health.desiredReplicas} replicas are ready. ${failing}, with ${restartTotal} restarts total. Active revision ${health.revision} is running image ${health.image}.`;
+  return `${health.deployment} is unhealthy. ${health.readyReplicas} of ${health.desiredReplicas} current replicas are ready. ${failing}, with ${restartTotal} restarts total. Active revision ${health.revision} is running image ${health.image}.`;
 }
 
 export function summarizeDeploys(history: Omit<DeployHistory, "summary">): string {
@@ -54,15 +111,34 @@ export function summarizeLogs(lines: string[]): string {
   return `Recent errors: ${clipped.join(" ")}`;
 }
 
-export function warningEventLines(events: K8sEvent[], deployment: string): string[] {
+function eventTime(event: K8sEvent): number {
+  const raw = event.lastTimestamp || event.eventTime || event.metadata?.creationTimestamp || "";
+  const parsed = Date.parse(raw);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+export function warningEventLines(
+  events: K8sEvent[],
+  deployment: string,
+  currentPodNames: string[] = [],
+): string[] {
+  const names = new Set(currentPodNames);
+  const seen = new Set<string>();
   return events
     .filter((event) => (event.type ?? "").toLowerCase() === "warning")
     .filter((event) => {
       const name = event.involvedObject?.name ?? "";
+      if (names.size > 0) return names.has(name) || name === deployment;
       return name.includes(deployment) || name.startsWith(deployment);
     })
-    .slice(0, 8)
-    .map((event) => `${event.reason ?? "Warning"}: ${event.message ?? "no message"}`);
+    .sort((a, b) => eventTime(b) - eventTime(a))
+    .map((event) => `${event.reason ?? "Warning"}: ${event.message ?? "no message"}`)
+    .filter((line) => {
+      if (seen.has(line)) return false;
+      seen.add(line);
+      return true;
+    })
+    .slice(0, 6);
 }
 
 export function ownedByDeployment(rs: K8sReplicaSet, deployment: K8sDeployment): boolean {
@@ -88,6 +164,7 @@ export function emptyHealth(mode: K8sMode, namespace: string, deployment: string
     healthy: false,
     pods: [],
     warningEvents: [],
+    terminatingPods: 0,
   };
   return { ...health, summary: summarizeHealth(health) };
 }
