@@ -11,7 +11,7 @@ function pollDelay(snapshot: IncidentSnapshot | null): number {
   return 12000;
 }
 
-export function useIncidentSocket() {
+export function useIncidentSocket(enabled = true) {
   const [snapshot, setSnapshot] = useState<IncidentSnapshot | null>(null);
   const [connected, setConnected] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -126,6 +126,12 @@ export function useIncidentSocket() {
       if (!document.hidden) void poll();
     }
 
+    if (!enabled) {
+      return () => {
+        cancelled = true;
+      };
+    }
+
     void boot().finally(() => {
       if (!cancelled) schedulePoll();
     });
@@ -138,7 +144,7 @@ export function useIncidentSocket() {
       document.removeEventListener("visibilitychange", onVisibility);
       socketRef.current?.close();
     };
-  }, []);
+  }, [enabled]);
 
   function setSnapshotSafe(
     next: IncidentSnapshot | null | ((prev: IncidentSnapshot | null) => IncidentSnapshot | null),

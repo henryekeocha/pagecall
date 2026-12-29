@@ -48,6 +48,8 @@ describe("speech sanitizer and postmortem prompt", () => {
     expect(prompt).not.toMatch(/offer a short postmortem SMS/);
     expect(prompt).not.toMatch(/1234/);
     expect(prompt).toMatch(/Never use template labels/);
+    expect(prompt).toMatch(/Do not apologize for being interrupted/);
+    expect(prompt).toMatch(/run the tool in the same turn/);
   });
 
   it("keeps the SMS offer when postmortem delivery is enabled", () => {

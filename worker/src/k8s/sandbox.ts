@@ -164,6 +164,7 @@ export function sandboxHealth(cluster: SandboxCluster): ClusterHealth {
     pods: cluster.pods,
     warningEvents: cluster.warningEvents,
     terminatingPods: 0,
+    servingReplicas: ready,
   };
   return { ...health, summary: summarizeHealth(health) };
 }
@@ -227,7 +228,7 @@ export class SandboxK8sClient implements ClusterClient {
     await this.store.set(next);
     return {
       revision: next.currentRevision,
-      summary: `Rolled ${next.deployment} back to revision ${next.currentRevision}. Ready replicas are recovering.`,
+      summary: `Restored the previous healthy template. Sandbox recorded that rollback as revision ${next.currentRevision}. Ready replicas are recovering.`,
     };
   }
 

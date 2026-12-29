@@ -164,6 +164,36 @@ describe("ConversationRelay protocol", () => {
     expect(spokenRelayText(sent)).toMatch(/Checkout API is healthy/);
   });
 
+  it("does not say a rollback started when the PIN is wrong", async () => {
+    class BadPinRollback implements LlmClient {
+      readonly provider = "demo" as const;
+      hop = 0;
+      async *stream(_request: LlmStreamRequest): AsyncIterable<LlmStreamEvent> {
+        this.hop += 1;
+        if (this.hop === 1) {
+          yield {
+            type: "tool_calls",
+            calls: [{ id: "r1", name: "rollback_deployment", arguments: { pin: "0000" } }],
+          };
+          yield { type: "done" };
+          return;
+        }
+        yield { type: "token", token: "The PIN did not match. Please say it again." };
+        yield { type: "done" };
+      }
+    }
+    const sent: unknown[] = [];
+    const session = new ConversationSession(new BadPinRollback(), hooks(sent));
+    await session.handle({ type: "setup", callSid: "SIM", from: "+15555550100" });
+    await session.handle({
+      type: "prompt",
+      voicePrompt: "The confirmation PIN is 0000.",
+      last: true,
+    });
+    expect(spokenRelayText(sent)).not.toMatch(/rolling that back now/i);
+    expect(spokenRelayText(sent)).toMatch(/PIN did not match/);
+  });
+
   it("does not acknowledge a closing thank-you and does not start a health check", async () => {
     const sent: unknown[] = [];
     const session = new ConversationSession(new (await import("../src/llm/demo")).DemoSreClient(), hooks(sent));

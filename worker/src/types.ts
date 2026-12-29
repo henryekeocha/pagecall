@@ -99,6 +99,7 @@ export interface ClusterHealth {
   warningEvents: string[];
   summary: string;
   terminatingPods?: number;
+  servingReplicas?: number;
 }
 
 export interface DeployRevision {

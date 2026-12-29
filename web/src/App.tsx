@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useIncidentSocket } from "./hooks/useIncidentSocket";
 import { fetchConfig, injectFault, resetHealthy, simSocketUrl, triggerCall } from "./lib/api";
-import { compactSummary, formatArgs, toolLabel, toolOutcome } from "./lib/audit";
+import { compactSummary, formatArgs, guardrailLabel, shortImage, toolLabel, toolOutcome } from "./lib/audit";
+import { LAYOUT_FIXTURE } from "./lib/layout-fixture";
 import type { GuardrailEvent, IncidentSnapshot, ToolAuditEvent, TranscriptTurn } from "./types";
 
 function formatMttr(ms: number | null): string {
@@ -24,8 +25,28 @@ function statusLabel(status: IncidentSnapshot["status"] | undefined): string {
   return status ?? "idle";
 }
 
+function ClampedText({ text, limit = 180 }: { text: string; limit?: number }) {
+  const [open, setOpen] = useState(false);
+  if (text.length <= limit) return <p className="mt-1 leading-6 wrap-anywhere">{text}</p>;
+  return (
+    <div className="mt-1">
+      <p className="leading-6 wrap-anywhere">{open ? text : `${text.slice(0, limit)}...`}</p>
+      <button type="button" className="mt-1 text-xs text-[var(--cyan)]" onClick={() => setOpen((value) => !value)}>
+        {open ? "Show less" : "Show more"}
+      </button>
+    </div>
+  );
+}
+
 export default function App() {
-  const { snapshot, setSnapshot, connected, error, partial } = useIncidentSocket();
+  const fixture = new URLSearchParams(window.location.search).get("fixture") === "layout";
+  const live = useIncidentSocket(!fixture);
+  const snapshot = fixture ? LAYOUT_FIXTURE : live.snapshot;
+  const setSnapshot = live.setSnapshot;
+  const connected = fixture ? true : live.connected;
+  const error = live.error;
+  const partial = fixture ? null : live.partial;
+  const [showAllRevisions, setShowAllRevisions] = useState(false);
   const [phone, setPhone] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -143,8 +164,10 @@ export default function App() {
     );
   }
 
-  const ready = snapshot?.cluster.readyReplicas ?? 0;
+  const ready = snapshot?.cluster.servingReplicas ?? snapshot?.cluster.readyReplicas ?? 0;
   const desired = snapshot?.cluster.desiredReplicas ?? 0;
+  const revisions = snapshot?.deploys.revisions ?? [];
+  const visibleRevisions = showAllRevisions ? revisions : revisions.slice(0, 3);
   const replicaPct = desired > 0 ? Math.round((ready / desired) * 100) : 0;
   const replicaFill = snapshot?.cluster.healthy ? Math.max(replicaPct, 8) : Math.max(replicaPct, 8);
   function guardrailFor(tool: ToolAuditEvent): GuardrailEvent | undefined {
@@ -284,7 +307,7 @@ export default function App() {
         </section>
 
         <section className="war-col fill-pane min-w-0">
-          <div className="panel flex min-h-0 flex-1 flex-col p-4">
+          <div className="panel audit-panel flex min-h-0 flex-1 flex-col p-4">
             <h2 className="text-sm font-semibold uppercase tracking-[0.18em] text-[var(--muted)]">
               Tool Execution & Audit
             </h2>
@@ -328,7 +351,7 @@ export default function App() {
             </div>
           </div>
 
-          <div className="panel p-4">
+          <div className="panel cluster-panel min-h-0 overflow-auto p-4">
             <div className="mb-3 flex items-center justify-between gap-2">
               <h2 className="text-sm font-semibold uppercase tracking-[0.18em] text-[var(--muted)]">
                 Cluster Health & Rollout
@@ -342,7 +365,9 @@ export default function App() {
                 <span>
                   {ready}/{desired} ready · rev {snapshot?.cluster.revision ?? "-"}
                 </span>
-                <span className="mono wrap-anywhere">{snapshot?.cluster.image}</span>
+                <span className="mono wrap-anywhere" title={snapshot?.cluster.image}>
+                  {shortImage(snapshot?.cluster.image)}
+                </span>
               </div>
               <div className="h-2.5 overflow-hidden rounded-full bg-slate-800 ring-1 ring-white/10">
                 <div
@@ -356,7 +381,8 @@ export default function App() {
                 <div key={pod.name} className="pod-row rounded-lg border border-[var(--line)] px-3 py-2 text-xs">
                   <span className="mono wrap-anywhere">{pod.name}</span>
                   <span className={pod.terminating ? "text-[var(--muted)]" : pod.ready ? "text-emerald-300" : "text-red-300"}>
-                    {pod.terminating ? "Terminating" : pod.reason || pod.phase} · {pod.restarts} restarts
+                    {pod.terminating ? "Terminating" : pod.reason || pod.phase} · {pod.restarts}{" "}
+                    {pod.restarts === 1 ? "restart" : "restarts"}
                   </span>
                 </div>
               ))}
@@ -368,12 +394,21 @@ export default function App() {
               </p>
             )}
             <div className="mt-3 space-y-1">
-              {(snapshot?.deploys.revisions ?? []).map((rev) => (
+              {visibleRevisions.map((rev) => (
                 <div key={rev.replicaSet} className="text-xs text-[var(--muted)] wrap-anywhere">
-                  rev {rev.revision} · {rev.image} · {rev.changeCause || "no change cause"}
+                  rev {rev.revision} · {shortImage(rev.image)} · {rev.changeCause || "no change cause"}
                   {rev.current ? " · current" : ""}
                 </div>
               ))}
+              {revisions.length > 3 && (
+                <button
+                  type="button"
+                  className="text-xs text-[var(--cyan)]"
+                  onClick={() => setShowAllRevisions((value) => !value)}
+                >
+                  {showAllRevisions ? "Show latest 3 revisions" : `Show all ${revisions.length} revisions`}
+                </button>
+              )}
             </div>
           </div>
         </section>
@@ -401,7 +436,7 @@ export default function App() {
                   <span className={event.allowed ? "text-emerald-300" : "text-red-300"}>
                     {event.allowed ? "ALLOWED" : "REJECTED"}
                   </span>{" "}
-                  {event.detail}
+                  {guardrailLabel(event.action, event.allowed, event.detail)}
                 </div>
               ))}
             </div>
@@ -411,6 +446,7 @@ export default function App() {
                   War Room handoff recorded
                 </div>
                 <p className="mt-1">Notes saved for the on-call engineer. No person was paged.</p>
+                <ClampedText text={snapshot.escalation.reason} />
               </div>
             )}
             {snapshot?.postmortem && (
@@ -418,7 +454,7 @@ export default function App() {
                 <div className="text-[11px] uppercase tracking-[0.16em] text-emerald-300">
                   Postmortem summary
                 </div>
-                <p className="mt-1 leading-6">{snapshot.postmortem.summary}</p>
+                <ClampedText text={snapshot.postmortem.summary} />
               </div>
             )}
           </div>
@@ -460,7 +496,7 @@ export default function App() {
       </main>
       <p className="px-1 text-xs text-[var(--muted)]">
         {twilioConfigured
-          ? "Live Twilio calling is active."
+          ? "Live Twilio calling is configured."
           : "Outbound calls need Twilio credentials and a public URL. Local review can use the simulator instead."}
       </p>
     </div>

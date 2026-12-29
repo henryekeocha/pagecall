@@ -89,9 +89,14 @@ export function summarizeHealth(health: Omit<ClusterHealth, "summary">): string 
     (pod) => pod.reason === "CrashLoopBackOff" || pod.restarts > 0 || !pod.ready,
   );
   const restartTotal = currentPods.reduce((sum, pod) => sum + pod.restarts, 0);
+  const restartWord = restartTotal === 1 ? "restart" : "restarts";
   const failing =
     crashing.length === 1 ? "1 pod is failing" : `${crashing.length} pods are failing`;
-  return `${health.deployment} is unhealthy. ${health.readyReplicas} of ${health.desiredReplicas} current replicas are ready. ${failing}, with ${restartTotal} restarts total. Active revision ${health.revision} is running image ${health.image}.`;
+  const serving = health.servingReplicas ?? health.readyReplicas;
+  if (serving > health.readyReplicas) {
+    return `${health.deployment} is rolling out revision ${health.revision}. ${serving} older pod${serving === 1 ? " is" : "s are"} still serving. The new revision has ${failing} to start, with ${restartTotal} ${restartWord}. Active image ${health.image}.`;
+  }
+  return `${health.deployment} is unhealthy. ${health.readyReplicas} of ${health.desiredReplicas} current replicas are ready. ${failing}, with ${restartTotal} ${restartWord} total. Active revision ${health.revision} is running image ${health.image}.`;
 }
 
 export function summarizeDeploys(history: Omit<DeployHistory, "summary">): string {

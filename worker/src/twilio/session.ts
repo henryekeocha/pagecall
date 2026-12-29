@@ -3,6 +3,8 @@ import { joinSpeech, redactInternalConfig, sanitizeForSpeech, sanitizeSpeechDelt
 import type { ChatMessage, LlmToolCall } from "../types";
 import { auditArgs, executeTool, type ToolResult, type ToolRuntime } from "../tools/execute";
 import { acknowledgementFor } from "./ack";
+import { extractPin, verifyPin } from "../tools/pin";
+import { isMutatingTool } from "../tools/definitions";
 import { parseRelayMessage, textToken, type RelayInbound } from "./protocol";
 
 export interface SessionHooks {
@@ -219,7 +221,16 @@ export class ConversationSession {
 
         if (pendingTools.length > 0) {
           if (!assistantText.trim() && !acknowledged) {
-            const ack = acknowledgementFor(this.lastCallerText, pendingTools, this.turnCount);
+            const runtime = this.hooks.toolRuntime();
+            const mutating = pendingTools.find((tool) => isMutatingTool(tool.name));
+            const pinValue =
+              typeof mutating?.arguments?.pin === "string"
+                ? mutating.arguments.pin
+                : extractPin(this.lastCallerText) ?? "";
+            const pinOk = !mutating || verifyPin(pinValue, runtime.pin).ok;
+            const ack = pinOk
+              ? acknowledgementFor(this.lastCallerText, pendingTools, this.turnCount)
+              : null;
             if (ack) await this.speakAck(ack);
             acknowledged = true;
           }

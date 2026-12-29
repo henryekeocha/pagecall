@@ -61,8 +61,9 @@ textarea {
 
 .war-grid {
   display: grid;
-  gap: 0.75rem;
+  gap: 1rem;
   min-width: 0;
+  align-items: stretch;
 }
 
 .panel {
@@ -121,9 +122,20 @@ textarea {
     min-height: 0;
     display: flex;
     flex-direction: column;
-    gap: 0.75rem;
+    gap: 1rem;
     overflow-x: hidden;
     overflow-y: auto;
+  }
+
+  .audit-panel,
+  .cluster-panel {
+    flex: 1 1 0;
+    min-height: 12rem;
+    overflow: hidden;
+  }
+
+  .cluster-panel {
+    overflow: auto;
   }
 
   .fill-pane {
@@ -138,8 +150,14 @@ textarea {
 }
 
 @media (min-width: 768px) and (max-width: 1279px) {
+  .war-grid > .panel,
+  .war-grid > .war-col {
+    min-height: 28rem;
+  }
+
   .transcript-pane {
-    max-height: min(72dvh, 40rem);
+    min-height: 22rem;
+    max-height: none;
   }
 }
 

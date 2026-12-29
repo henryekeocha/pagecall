@@ -33,6 +33,26 @@ describe("cluster health summaries", () => {
   it("uses singular grammar when one pod is failing", () => {
     expect(summarizeHealth(unhealthy(1))).toContain("1 pod is failing");
     expect(summarizeHealth(unhealthy(1))).not.toContain("1 pods are failing");
+    expect(summarizeHealth({ ...unhealthy(1), readyReplicas: 2 })).toContain("3 restarts");
+  });
+
+  it("uses singular restart grammar", () => {
+    const health = unhealthy(1);
+    health.pods[0]!.restarts = 1;
+    expect(summarizeHealth(health)).toContain("1 restart");
+    expect(summarizeHealth(health)).not.toContain("1 restarts");
+  });
+
+  it("reports older serving pods during a rolling fault", () => {
+    const summary = summarizeHealth({
+      ...unhealthy(1),
+      readyReplicas: 0,
+      servingReplicas: 2,
+      revision: "17",
+    });
+    expect(summary).toContain("2 older pods are still serving");
+    expect(summary).toContain("failing to start");
+    expect(summary).not.toContain("0 of 3 current replicas are ready");
   });
 
   it("keeps plural grammar for zero or many failing pods", () => {

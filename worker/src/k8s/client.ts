@@ -147,16 +147,20 @@ export class K8sClient implements ClusterClient {
     const replicaSet = currentReplicaSet(dep, replicaSets);
     const selected = selectCurrentPods(pods, replicaSet);
     const views = selected.current.map(podView);
+    const olderServing = pods
+      .filter((pod) => !selected.current.includes(pod) && !selected.terminating.includes(pod))
+      .map(podView);
     const terminatingViews = selected.terminating.map(podView);
     const desired = dep.spec?.replicas ?? 0;
     const ready = views.filter((pod) => pod.ready).length;
+    const serving = [...views, ...olderServing].filter((pod) => pod.ready).length;
     const health: Omit<ClusterHealth, "summary"> = {
       mode: "live",
       namespace: this.ns(),
       deployment: name,
       desiredReplicas: desired,
       readyReplicas: ready,
-      availableReplicas: dep.status?.availableReplicas ?? ready,
+      availableReplicas: dep.status?.availableReplicas ?? serving,
       revision: replicaRevision(dep.metadata),
       image: containerImage(dep.spec?.template),
       healthy:
@@ -164,13 +168,14 @@ export class K8sClient implements ClusterClient {
         ready === desired &&
         views.length >= desired &&
         views.every((pod) => pod.ready),
-      pods: [...views, ...terminatingViews],
+      pods: [...views, ...olderServing, ...terminatingViews],
       warningEvents: warningEventLines(
         events,
         name,
-        views.map((pod) => pod.name),
+        [...views, ...olderServing].map((pod) => pod.name),
       ),
       terminatingPods: terminatingViews.length,
+      servingReplicas: serving,
     };
     return { ...health, summary: summarizeHealth(health) };
   }
@@ -299,10 +304,12 @@ export class K8sClient implements ClusterClient {
         body: JSON.stringify(operations),
       },
     );
-    const revision = replicaRevision(previous.metadata);
+    const restored = replicaRevision(previous.metadata);
+    const updated = await this.getDeployment(name);
+    const assigned = replicaRevision(updated.metadata);
     return {
-      revision,
-      summary: `Patched ${name} back to ReplicaSet revision ${revision}. Watch ready replicas climb as pods restart.`,
+      revision: assigned,
+      summary: `Restored the revision ${restored} template. Kubernetes assigned new revision ${assigned} for that rollback. Watch ready replicas climb as pods restart.`,
     };
   }
 

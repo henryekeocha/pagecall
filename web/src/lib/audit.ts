@@ -27,6 +27,20 @@ export function formatArgs(args: Record<string, unknown>): string {
     .join(" · ");
 }
 
+export function shortImage(image: string | undefined): string {
+  if (!image) return "unknown image";
+  const parts = image.split("/");
+  return parts[parts.length - 1] || image;
+}
+
+export function guardrailLabel(action: string, allowed: boolean, detail: string): string {
+  const verb = action === "scale_deployment" ? "Scale" : "Rollback";
+  if (allowed) return `${verb} allowed after the PIN matched.`;
+  if (/mismatch/i.test(detail)) return `${verb} blocked because the PIN did not match.`;
+  if (/missing/i.test(detail)) return `${verb} blocked because no PIN was given.`;
+  return `${verb} blocked.`;
+}
+
 export function compactSummary(summary: string): string {
   const clipped = summary.replace(/\s+/g, " ").trim();
   return clipped.length > 110 ? `${clipped.slice(0, 107)}...` : clipped;
