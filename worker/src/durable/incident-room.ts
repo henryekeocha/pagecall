@@ -10,6 +10,7 @@ import { buildSystemPrompt } from "../llm/prompt";
 import { formatCallerContext } from "../memory/format";
 import { callDurationExceeded } from "../security/rate-limit";
 import { sendSms } from "../twilio/rest";
+import { isPinRequest } from "../twilio/pin-speech";
 import { ConversationSession } from "../twilio/session";
 import { redactInternalConfig } from "../llm/prompt";
 import type {
@@ -125,6 +126,7 @@ export class IncidentRoom extends DurableObject<Env> {
     this.setMeta("callerOutcomeKey", "");
     this.setMeta("lastCallerText", "");
     this.setMeta("lastAgentText", "");
+    this.setMeta("pinRequested", "");
     this.setMeta("clusterCache", "");
     this.setMeta("deployCache", "");
     this.setMeta("clusterFetchedAt", "");
@@ -241,8 +243,18 @@ export class IncidentRoom extends DurableObject<Env> {
     }
     this.setMeta("callClosedFor", callSid);
     await this.addTranscript("system", `Call closed: ${humanCloseReason(reason)}`);
+    this.keepResolvedStatus();
     await this.persistCallerOutcome(humanCloseReason(reason));
     this.broadcast({ type: "status", payload: await this.getSnapshot() });
+  }
+
+  private keepResolvedStatus(): void {
+    const cluster = this.readStoredCluster();
+    if (!this.meta("recoveredAt") || !cluster?.healthy) return;
+    const status = this.meta("status");
+    if (status === "escalated" || status === "mitigating" || status === "investigating") {
+      this.setMeta("status", "recovered");
+    }
   }
 
   async alarm(): Promise<void> {
@@ -389,7 +401,9 @@ export class IncidentRoom extends DurableObject<Env> {
       this.setMeta("callActive", "false");
       this.callSocket = null;
       if (wasActive) {
+        this.keepResolvedStatus();
         await this.persistCallerOutcome("call ended");
+        this.broadcast({ type: "status", payload: await this.getSnapshot() });
       }
     }
     if (code >= 1000 && code < 5000 && ![1004, 1005, 1006, 1015].includes(code)) {
@@ -447,6 +461,7 @@ export class IncidentRoom extends DurableObject<Env> {
         }
         if (role === "caller") this.setMeta("lastCallerText", text);
         if (role === "agent" && !extra?.partial) this.setMeta("lastAgentText", text);
+        if (role === "agent" && isPinRequest(text)) this.setMeta("pinRequested", "true");
         await this.addTranscript(role, text, extra?.interrupted);
       },
       onBargeIn: async (heard) => {
@@ -559,7 +574,7 @@ export class IncidentRoom extends DurableObject<Env> {
               reason: redactInternalConfig(String(record.handoff.reason ?? record.reason)),
             },
           };
-          this.setMeta("status", "escalated");
+          if (this.meta("status") !== "recovered") this.setMeta("status", "escalated");
           this.setMeta("escalation", JSON.stringify(safeRecord));
           this.broadcast({ type: "escalation", payload: safeRecord });
         },
@@ -574,6 +589,8 @@ export class IncidentRoom extends DurableObject<Env> {
             .join(" "),
           postmortemSmsEnabled: this.config().postmortemSmsEnabled,
         }),
+      pinAlreadyRequested: () => this.meta("pinRequested") === "true",
+      markPinRequested: () => this.setMeta("pinRequested", "true"),
     });
     return this.session;
   }
@@ -648,6 +665,31 @@ export class IncidentRoom extends DurableObject<Env> {
     text: string,
     interrupted = false,
   ): Promise<void> {
+    const last = this.ctx.storage.sql
+      .exec<{
+        id: string;
+        ts: number;
+        role: TranscriptTurn["role"];
+        text: string;
+        interrupted: number;
+      }>("SELECT id, ts, role, text, interrupted FROM transcripts ORDER BY ts DESC LIMIT 1")
+      .toArray()[0];
+    if (last && last.role === role && last.text === text) {
+      if (interrupted && !last.interrupted) {
+        this.ctx.storage.sql.exec("UPDATE transcripts SET interrupted = 1 WHERE id = ?", last.id);
+        this.broadcast({
+          type: "transcript",
+          payload: {
+            id: last.id,
+            ts: last.ts,
+            role: last.role,
+            text: last.text,
+            interrupted: true,
+          } satisfies TranscriptTurn,
+        });
+      }
+      return;
+    }
     const turn: TranscriptTurn = {
       id: crypto.randomUUID(),
       ts: Date.now(),

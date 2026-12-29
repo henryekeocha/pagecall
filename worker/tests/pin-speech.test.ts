@@ -1,0 +1,34 @@
+import { describe, expect, it } from "vitest";
+import {
+  callerAskedToMutate,
+  callerGaveWrongPin,
+  isPinRequest,
+  pinRepeatAllowed,
+  stripPinRequests,
+} from "../src/twilio/pin-speech";
+
+describe("PIN speech guard", () => {
+  it("detects a spoken PIN request", () => {
+    expect(isPinRequest("Please read back the 4-digit War Room confirmation PIN.")).toBe(true);
+    expect(isPinRequest("Checkout API is healthy on revision 20.")).toBe(false);
+  });
+
+  it("allows another PIN request only after a mutate ask or a wrong PIN", () => {
+    expect(callerAskedToMutate("Please roll back checkout-api.")).toBe(true);
+    expect(callerGaveWrongPin("The confirmation PIN is 0000", "4821")).toBe(true);
+    expect(
+      pinRepeatAllowed({ callerText: "What is the replica count?", expectedPin: "4821" }),
+    ).toBe(false);
+    expect(
+      pinRepeatAllowed({ callerText: "Please scale to 4 replicas.", expectedPin: "4821" }),
+    ).toBe(true);
+  });
+
+  it("strips repeated PIN request sentences and keeps the rest of the reply", () => {
+    expect(
+      stripPinRequests(
+        "Checkout API is healthy. Please read back the confirmation PIN. I can write the postmortem next.",
+      ),
+    ).toBe("Checkout API is healthy. I can write the postmortem next.");
+  });
+});

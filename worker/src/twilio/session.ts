@@ -5,6 +5,12 @@ import { auditArgs, executeTool, type ToolResult, type ToolRuntime } from "../to
 import { acknowledgementFor } from "./ack";
 import { extractPin, verifyPin } from "../tools/pin";
 import { isMutatingTool } from "../tools/definitions";
+import {
+  isPinRequest,
+  pinRepeatAllowed,
+  splitSpokenSentences,
+  stripPinRequests,
+} from "./pin-speech";
 import { parseRelayMessage, textToken, type RelayInbound } from "./protocol";
 
 export interface SessionHooks {
@@ -26,6 +32,8 @@ export interface SessionHooks {
   onDtmf?: (digits: string) => Promise<void> | void;
   toolRuntime: () => ToolRuntime;
   systemPrompt: () => string;
+  pinAlreadyRequested?: () => boolean;
+  markPinRequested?: () => void;
 }
 
 export class ConversationSession {
@@ -40,6 +48,10 @@ export class ConversationSession {
   private lastCallerText = "";
   private lastAgentText = "";
   private turnCount = 0;
+  private pinRequested = false;
+  private stripPinThisTurn = false;
+  private pinSentence = "";
+  private interruptedHeard = "";
 
   constructor(
     private readonly llm: LlmClient,
@@ -89,6 +101,7 @@ export class ConversationSession {
       case "setup":
         await this.hooks.onSetup(message);
         this.messages = [{ role: "system", content: this.hooks.systemPrompt() }];
+        this.pinRequested = Boolean(this.hooks.pinAlreadyRequested?.());
         return;
       case "prompt":
         await this.handlePrompt(message.voicePrompt, message.last);
@@ -139,15 +152,22 @@ export class ConversationSession {
       await this.hooks.onTranscript("agent", "", { clearPartial: true });
       return;
     }
-    if (this.spoken || heard) {
+    const interruptedText = heard || this.spoken;
+    if (interruptedText.trim() && interruptedText === this.interruptedHeard) {
+      await this.hooks.onBargeIn(interruptedText);
+      await this.hooks.onTranscript("agent", "", { clearPartial: true });
+      return;
+    }
+    if (interruptedText.trim()) {
+      this.interruptedHeard = interruptedText;
       this.messages.push({
         role: "assistant",
-        content: heard || this.spoken,
+        content: interruptedText,
       });
     }
-    await this.hooks.onBargeIn(heard);
-    if (heard) {
-      await this.hooks.onTranscript("agent", heard, { interrupted: true });
+    await this.hooks.onBargeIn(interruptedText || heard);
+    if (interruptedText.trim()) {
+      await this.hooks.onTranscript("agent", interruptedText, { interrupted: true });
     } else {
       await this.hooks.onTranscript("agent", "", { clearPartial: true });
     }
@@ -164,13 +184,53 @@ export class ConversationSession {
     }
   }
 
-  private speakDelta(delta: string): void {
-    const spoken = sanitizeSpeechDelta(delta);
-    if (!spoken) return;
-    const joined = joinSpeech(this.spoken, spoken);
+  private pinWasRequested(): boolean {
+    return this.pinRequested || Boolean(this.hooks.pinAlreadyRequested?.());
+  }
+
+  private notePinRequested(): void {
+    this.pinRequested = true;
+    this.hooks.markPinRequested?.();
+  }
+
+  private shouldStripPinRequests(): boolean {
+    if (!this.pinWasRequested()) return false;
+    return !pinRepeatAllowed({
+      callerText: this.lastCallerText,
+      expectedPin: this.hooks.toolRuntime().pin,
+    });
+  }
+
+  private emitSpeech(delta: string): void {
+    if (!delta) return;
+    const joined = joinSpeech(this.spoken, delta);
     const outbound = joined.slice(this.spoken.length);
     this.spoken = joined;
     if (outbound) this.hooks.sendRelay(textToken(outbound, false));
+    if (isPinRequest(this.spoken)) this.notePinRequested();
+  }
+
+  private flushPinBuffer(force: boolean): void {
+    if (!this.pinSentence) return;
+    const { complete, rest } = splitSpokenSentences(this.pinSentence);
+    const pending = force ? [...complete, rest] : complete;
+    this.pinSentence = force ? "" : rest;
+    for (const sentence of pending) {
+      if (!sentence) continue;
+      if (this.stripPinThisTurn && isPinRequest(sentence)) continue;
+      this.emitSpeech(sentence);
+    }
+  }
+
+  private speakDelta(delta: string): void {
+    const spoken = sanitizeSpeechDelta(delta);
+    if (!spoken) return;
+    if (!this.stripPinThisTurn) {
+      this.emitSpeech(spoken);
+      return;
+    }
+    this.pinSentence = joinSpeech(this.pinSentence, spoken);
+    this.flushPinBuffer(false);
   }
 
   private async speakAck(text: string): Promise<void> {
@@ -187,6 +247,9 @@ export class ConversationSession {
     const signal = this.abort.signal;
     this.turnActive = true;
     this.spoken = "";
+    this.pinSentence = "";
+    this.interruptedHeard = "";
+    this.stripPinThisTurn = this.shouldStripPinRequests();
     this.lastAck = "";
     let assistantText = "";
     let pendingTools: LlmToolCall[] = [];
@@ -270,7 +333,12 @@ export class ConversationSession {
           continue;
         }
 
-        const spokenBody = sanitizeForSpeech(this.spoken || assistantText) || assistantText || "I am still here.";
+        this.flushPinBuffer(true);
+        let spokenBody = sanitizeForSpeech(this.spoken || assistantText) || assistantText || "I am still here.";
+        if (this.stripPinThisTurn) {
+          spokenBody = stripPinRequests(spokenBody) || "I am still on the line.";
+        }
+        if (isPinRequest(spokenBody)) this.notePinRequested();
         this.hooks.sendRelay(textToken("", true));
         this.heard = spokenBody;
         this.committedSpeech = spokenBody;
@@ -293,7 +361,7 @@ export class ConversationSession {
       await this.hooks.onTranscript("system", message);
       settled = true;
     } finally {
-      if (!settled) {
+      if (!settled && !this.interruptedHeard) {
         await this.hooks.onTranscript("agent", "", { clearPartial: true });
       }
       if (this.abort?.signal === signal) this.abort = null;

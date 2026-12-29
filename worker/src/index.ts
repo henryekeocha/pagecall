@@ -324,8 +324,8 @@ export default {
         const snapshot = (await room(env, incidentId).getSnapshot()) as IncidentSnapshot;
         const greeting =
           snapshot.status === "recovered" || snapshot.status === "escalated" || snapshot.status === "idle"
-            ? "SRE commander on the line. There is no active incident right now. How can I help?"
-            : "SRE incident commander on the line. Checkout API is the active service. Tell me what you are seeing.";
+            ? "SRE commander on the line. How can I help?"
+            : "SRE commander on the line. Tell me what you are seeing.";
         return twimlResponse(
           buildConversationRelayTwiml({
             config: { ...config, publicBaseUrl: config.publicBaseUrl || url.origin },

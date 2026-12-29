@@ -133,6 +133,9 @@ describe("ConversationRelay protocol", () => {
     expect(twiml).toContain("CrashLoopBackOff");
     expect(twiml).not.toContain("cut to the chase");
     expect(twiml).toContain('echoPromptFiltering="true"');
+    expect(twiml).toContain('welcomeGreetingInterruptible="dtmf"');
+    expect(twiml).toContain('interruptible="true"');
+    expect(twiml).toContain('ignoreBackchannel="true"');
   });
 
   it("acknowledges before silent tool calls and keeps sentence spacing", async () => {
@@ -342,6 +345,67 @@ describe("ConversationRelay protocol", () => {
     expect(transcripts.at(-1)).toMatchObject({ text: "Checkout API is healthy." });
     expect(transcripts.at(-1)?.partial).toBeFalsy();
     expect(transcripts.filter((turn) => turn.partial).length).toBeGreaterThan(0);
+  });
+
+  it("asks for the PIN on the first request, then strips later unsolicited PIN requests without dropping other speech", async () => {
+    class PinThenStatus implements LlmClient {
+      readonly provider = "anthropic" as const;
+      hop = 0;
+      async *stream(_request: LlmStreamRequest): AsyncIterable<LlmStreamEvent> {
+        this.hop += 1;
+        if (this.hop === 1) {
+          yield { type: "token", token: "Please read back the 4-digit confirmation PIN." };
+        } else {
+          yield { type: "token", token: "Checkout " };
+          yield { type: "token", token: "API is healthy. " };
+          yield { type: "token", token: "Please read back the confirmation PIN." };
+        }
+        yield { type: "done" };
+      }
+    }
+    const sent: unknown[] = [];
+    const session = new ConversationSession(new PinThenStatus(), hooks(sent));
+    await session.handle({ type: "setup", callSid: "SIM", from: "+15555550100" });
+    await session.handle({
+      type: "prompt",
+      voicePrompt: "Please roll back checkout-api.",
+      last: true,
+    });
+    expect(spokenRelayText(sent)).toMatch(/confirmation PIN/);
+    sent.length = 0;
+    await session.handle({
+      type: "prompt",
+      voicePrompt: "Is checkout-api healthy now?",
+      last: true,
+    });
+    expect(spokenRelayText(sent)).toMatch(/Checkout API is healthy/);
+    expect(spokenRelayText(sent)).not.toMatch(/PIN/);
+  });
+
+  it("keeps interrupted agent text in the transcript", async () => {
+    const llm = new SlowClient();
+    const sent: unknown[] = [];
+    const transcripts: Array<{ text: string; interrupted?: boolean }> = [];
+    const session = new ConversationSession(llm, {
+      ...hooks(sent),
+      onTranscript: (_role, text, extra) => {
+        transcripts.push({ text, interrupted: extra?.interrupted });
+      },
+    });
+    const turn = session.handle({
+      type: "prompt",
+      voicePrompt: "What is going on?",
+      last: true,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    await session.handle({
+      type: "interrupt",
+      utteranceUntilInterrupt: "Checkout ",
+      durationUntilInterruptMs: 180,
+    });
+    await turn;
+    expect(transcripts.some((turnItem) => turnItem.interrupted && turnItem.text.startsWith("Checkout"))).toBe(true);
+    expect(transcripts.filter((turnItem) => turnItem.interrupted && turnItem.text.startsWith("Checkout"))).toHaveLength(1);
   });
 
   it("clears the streaming placeholder when a turn is interrupted", async () => {

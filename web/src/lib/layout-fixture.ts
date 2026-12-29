@@ -32,7 +32,7 @@ export const LAYOUT_FIXTURE: IncidentSnapshot = {
   callActive: false,
   callSid: "CA-FIXTURE",
   callerPhone: "+15555550100",
-  transcripts: Array.from({ length: 8 }, (_, index) => ({
+  transcripts: Array.from({ length: 16 }, (_, index) => ({
     id: `turn-${index}`,
     ts: Date.now() - (8 - index) * 4000,
     role: index % 2 === 0 ? "caller" : "agent",

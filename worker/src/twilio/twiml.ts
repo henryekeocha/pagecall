@@ -38,7 +38,7 @@ export function buildConversationRelayTwiml(options: {
   const attrs: string[] = [
     `url="${xmlEscape(url)}"`,
     `welcomeGreeting="${xmlEscape(greeting)}"`,
-    `welcomeGreetingInterruptible="any"`,
+    `welcomeGreetingInterruptible="dtmf"`,
     `interruptible="true"`,
     `interruptSensitivity="medium"`,
     `dtmfDetection="true"`,
