@@ -168,7 +168,18 @@ A single-node k3s VM can be prepared with the OpenTofu module in [`infra/`](infr
 - `k8s/rbac.yaml`
 - `k8s/checkout-api-v1.yaml`
 
-If a live cluster was created earlier, re-apply `k8s/checkout-api-v1.yaml` so the readiness probe uses a 3 second timeout. That does not require reprovisioning the VM. The Worker reset path also writes the same probe settings.
+If a live cluster was created earlier, re-apply `k8s/checkout-api-v1.yaml` so the readiness probe uses a 3 second timeout and checkout-api uses the smaller CPU and memory requests. That does not require reprovisioning the VM. The Worker reset path also writes the same probe and resource settings.
+
+On a 1 GB k3s VM, disable unused k3s add-ons if they are still running:
+
+```bash
+# on the VM, without replacing the droplet
+sudo mkdir -p /etc/rancher/k3s/config.yaml.d
+printf '%s\n' 'disable:' '  - metrics-server' '  - local-storage' | sudo tee /etc/rancher/k3s/config.yaml
+sudo systemctl restart k3s
+```
+
+Do not re-apply the OpenTofu module just to change those add-ons. A new apply can recreate the VM.
 
 `fault-inject.sh` applies `k8s/checkout-api-v2-broken.yaml`, which starts a bad rollout. Pods crash because `CHECKOUT_DB_DSN` is missing.
 

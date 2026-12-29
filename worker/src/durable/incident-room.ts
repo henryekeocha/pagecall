@@ -3,6 +3,8 @@ import { loadConfig, type AppConfig } from "../config";
 import type { Env } from "../env";
 import { json } from "../http";
 import { createClusterClient } from "../k8s/factory";
+import { emptyHealth } from "../k8s/summarize";
+import { friendlyK8sError } from "../k8s/timeout";
 import { createLlmClient } from "../llm/factory";
 import { buildSystemPrompt } from "../llm/prompt";
 import { formatCallerContext } from "../memory/format";
@@ -34,9 +36,13 @@ interface InitPayload {
   injectFault: boolean;
 }
 
+const CLUSTER_CACHE_MS = 4000;
+const CLUSTER_REFRESH_ALARM_MS = 8000;
+
 export class IncidentRoom extends DurableObject<Env> {
   private session: ConversationSession | null = null;
   private callSocket: WebSocket | null = null;
+  private clusterRefresh: Promise<void> | null = null;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -119,6 +125,10 @@ export class IncidentRoom extends DurableObject<Env> {
     this.setMeta("callerOutcomeKey", "");
     this.setMeta("lastCallerText", "");
     this.setMeta("lastAgentText", "");
+    this.setMeta("clusterCache", "");
+    this.setMeta("deployCache", "");
+    this.setMeta("clusterFetchedAt", "");
+    this.setMeta("clusterError", "");
     this.session?.clearSpoken();
     this.ctx.storage.sql.exec("DELETE FROM transcripts");
     this.ctx.storage.sql.exec("DELETE FROM tools");
@@ -128,22 +138,35 @@ export class IncidentRoom extends DurableObject<Env> {
       : `Incident room ${payload.incidentId} is standing by.`);
     const snapshot = await this.getSnapshot();
     this.broadcast({ type: "snapshot", payload: snapshot });
+    if (payload.injectFault) await this.scheduleNextAlarm();
     return snapshot;
   }
 
   async getSnapshot(): Promise<IncidentSnapshot> {
     const config = this.config();
-    const clusterClient = await createClusterClient(this.env, config);
-    const cluster = await clusterClient.getHealth(config.k8sDeployment);
-    const deploys = await clusterClient.inspectDeploys(config.k8sDeployment);
+    const cluster = this.readStoredCluster() ?? {
+      ...emptyHealth(config.k8sMode, config.k8sNamespace, config.k8sDeployment),
+    };
+    const deploys = this.readStoredDeploys() ?? {
+      deployment: config.k8sDeployment,
+      revisions: [],
+      summary: "Rollout history is refreshing.",
+    };
+    this.scheduleClusterRefresh();
     const startedAt = numberOrNull(this.meta("startedAt"));
     const recoveredAt = numberOrNull(this.meta("recoveredAt"));
     let status = (this.meta("status") as IncidentStatus | null) ?? "idle";
-    if (!cluster.healthy && (status === "investigating" || status === "mitigating" || status === "idle")) {
+    const clusterReady = Boolean(this.meta("clusterFetchedAt"));
+    if (
+      clusterReady &&
+      !cluster.healthy &&
+      (status === "investigating" || status === "mitigating" || status === "idle")
+    ) {
       this.setMeta("seenUnhealthy", "true");
     }
     const seenUnhealthy = this.meta("seenUnhealthy") === "true";
     if (
+      clusterReady &&
       cluster.healthy &&
       seenUnhealthy &&
       (status === "investigating" || status === "mitigating")
@@ -233,9 +256,88 @@ export class IncidentRoom extends DurableObject<Env> {
       return;
     }
     if (this.meta("status") === "investigating" || this.meta("status") === "mitigating") {
+      await this.refreshCluster();
       this.broadcast({ type: "cluster", payload: await this.getSnapshot() });
-      await this.ctx.storage.setAlarm(Date.now() + 4000);
+      await this.scheduleNextAlarm();
     }
+  }
+
+  private readStoredCluster(): IncidentSnapshot["cluster"] | null {
+    return parseJson<IncidentSnapshot["cluster"]>(this.meta("clusterCache"));
+  }
+
+  private readStoredDeploys(): IncidentSnapshot["deploys"] | null {
+    return parseJson<IncidentSnapshot["deploys"]>(this.meta("deployCache"));
+  }
+
+  private scheduleClusterRefresh(force = false): void {
+    const fetchedAt = numberOrNull(this.meta("clusterFetchedAt")) ?? 0;
+    if (!force && Date.now() - fetchedAt < CLUSTER_CACHE_MS) return;
+    this.ctx.waitUntil(this.refreshCluster());
+  }
+
+  private async refreshCluster(): Promise<void> {
+    if (this.clusterRefresh) return this.clusterRefresh;
+    this.clusterRefresh = this.refreshClusterOnce().finally(() => {
+      this.clusterRefresh = null;
+    });
+    return this.clusterRefresh;
+  }
+
+  private async refreshClusterOnce(): Promise<void> {
+    const config = this.config();
+    try {
+      const client = await createClusterClient(this.env, config);
+      const [cluster, deploys] = await Promise.all([
+        client.getHealth(config.k8sDeployment),
+        client.inspectDeploys(config.k8sDeployment),
+      ]);
+      this.setMeta("clusterCache", JSON.stringify(cluster));
+      this.setMeta("deployCache", JSON.stringify(deploys));
+      this.setMeta("clusterFetchedAt", String(Date.now()));
+      this.setMeta("clusterError", "");
+      let status = (this.meta("status") as IncidentStatus | null) ?? "idle";
+      if (!cluster.healthy && (status === "investigating" || status === "mitigating" || status === "idle")) {
+        this.setMeta("seenUnhealthy", "true");
+      }
+      if (
+        cluster.healthy &&
+        this.meta("seenUnhealthy") === "true" &&
+        (status === "investigating" || status === "mitigating")
+      ) {
+        this.setMeta("status", "recovered");
+        if (!this.meta("recoveredAt")) this.setMeta("recoveredAt", String(Date.now()));
+      }
+      this.broadcast({ type: "cluster", payload: await this.getSnapshot() });
+    } catch (error) {
+      const summary = friendlyK8sError(error);
+      const previous = this.readStoredCluster();
+      if (previous) {
+        this.setMeta("clusterCache", JSON.stringify({ ...previous, summary }));
+      } else {
+        const health = emptyHealth(config.k8sMode, config.k8sNamespace, config.k8sDeployment);
+        health.summary = summary;
+        this.setMeta("clusterCache", JSON.stringify(health));
+      }
+      this.setMeta("clusterError", summary);
+      this.setMeta("clusterFetchedAt", String(Date.now()));
+      this.broadcast({ type: "cluster", payload: await this.getSnapshot() });
+    }
+  }
+
+  private async scheduleNextAlarm(): Promise<void> {
+    const config = this.config();
+    const callStartedAt = numberOrNull(this.meta("callStartedAt"));
+    const callDeadline =
+      this.meta("callActive") === "true" && callStartedAt
+        ? callStartedAt + config.maxCallDurationSec * 1000
+        : null;
+    const refreshAt =
+      this.meta("status") === "investigating" || this.meta("status") === "mitigating"
+        ? Date.now() + CLUSTER_REFRESH_ALARM_MS
+        : null;
+    const next = [callDeadline, refreshAt].filter((value): value is number => Boolean(value)).sort((a, b) => a - b)[0];
+    if (next) await this.ctx.storage.setAlarm(next);
   }
 
   async fetch(request: Request): Promise<Response> {
@@ -369,12 +471,15 @@ export class IncidentRoom extends DurableObject<Env> {
         );
         if (event.name === "rollback_deployment" && event.ok) {
           this.setMeta("status", "mitigating");
-          const health = await (await createClusterClient(this.env, this.config())).getHealth();
-          if (health.healthy) {
+          await this.refreshCluster();
+          const health = this.readStoredCluster();
+          if (health?.healthy) {
             this.setMeta("status", "recovered");
             this.setMeta("recoveredAt", String(Date.now()));
             await this.persistCallerOutcome("recovered");
           }
+        } else {
+          this.scheduleClusterRefresh(true);
         }
         this.broadcast({ type: "tool", payload: record });
         this.broadcast({ type: "cluster", payload: await this.getSnapshot() });
@@ -387,7 +492,7 @@ export class IncidentRoom extends DurableObject<Env> {
         if (!this.meta("callStartedAt")) this.setMeta("callStartedAt", String(Date.now()));
         this.setMeta("callClosedFor", "");
         if (this.meta("status") === "idle") this.setMeta("status", "investigating");
-        await this.ctx.storage.setAlarm(Date.now() + config.maxCallDurationSec * 1000);
+        await this.scheduleNextAlarm();
         if (!reconnect) {
           await this.addTranscript(
             "system",

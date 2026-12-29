@@ -51,20 +51,46 @@ async function requireTwilioSignature(
   return null;
 }
 
-async function idleSnapshot(env: Env, request: Request): Promise<IncidentSnapshot> {
+const IDLE_CACHE_MS = 8000;
+
+async function refreshIdleCluster(env: Env, request: Request): Promise<void> {
+  const config = loadConfig(env, request.url);
+  if (config.k8sMode !== "live") return;
+  try {
+    const cluster = await createClusterClient(env, config);
+    const health = await cluster.getHealth();
+    const deploys = await cluster.inspectDeploys();
+    await control(env).setIdleClusterCache(health, deploys);
+  } catch {
+    // Keep the last idle cache if the cluster API is slow.
+  }
+}
+
+async function idleSnapshot(env: Env, request: Request, ctx?: ExecutionContext): Promise<IncidentSnapshot> {
   const config = loadConfig(env, request.url);
   if (config.k8sMode === "live") {
-    try {
-      const cluster = await createClusterClient(env, config);
-      const health = await cluster.getHealth();
-      const deploys = await cluster.inspectDeploys();
-      return emptySnapshot(config.k8sMode, health, deploys);
-    } catch (error) {
-      const health = sandboxHealth(createHealthySandbox(config.k8sNamespace, config.k8sDeployment));
-      health.mode = "live";
-      health.summary = error instanceof Error ? error.message : "Live cluster unavailable";
-      return emptySnapshot("live", health, { deployment: config.k8sDeployment, revisions: [], summary: health.summary });
+    const cachedRaw = await control(env).getIdleClusterCache();
+    const cached = cachedRaw
+      ? (JSON.parse(cachedRaw) as {
+          ts: number;
+          cluster: IncidentSnapshot["cluster"];
+          deploys: IncidentSnapshot["deploys"];
+        })
+      : null;
+    if (!cached || Date.now() - cached.ts >= IDLE_CACHE_MS) {
+      ctx?.waitUntil(refreshIdleCluster(env, request));
     }
+    if (cached) {
+      return emptySnapshot("live", cached.cluster, cached.deploys);
+    }
+    const health = sandboxHealth(createHealthySandbox(config.k8sNamespace, config.k8sDeployment));
+    health.mode = "live";
+    health.summary = "Cluster status is refreshing.";
+    return emptySnapshot("live", health, {
+      deployment: config.k8sDeployment,
+      revisions: [],
+      summary: "Rollout history is refreshing.",
+    });
   }
   const sandbox = await control(env).getSandbox(config.k8sNamespace, config.k8sDeployment);
   return emptySnapshot("sandbox", sandboxHealth(sandbox), sandboxDeploys(sandbox));
@@ -122,7 +148,7 @@ async function ensureIncident(
 }
 
 export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
+  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     if (request.method === "OPTIONS") return corsPreflight();
     const url = new URL(request.url);
     const config = loadConfig(env, request.url);
@@ -152,7 +178,7 @@ export default {
 
       if (url.pathname === "/api/incidents/current" && request.method === "GET") {
         const current = await control(env).getCurrentIncidentId();
-        if (!current) return json(await idleSnapshot(env, request));
+        if (!current) return json(await idleSnapshot(env, request, ctx));
         return json(await room(env, current).getSnapshot());
       }
 
@@ -178,7 +204,7 @@ export default {
           await room(env, current).markRecovered("cluster reset to healthy");
           return json(await room(env, current).getSnapshot());
         }
-        return json(await idleSnapshot(env, request));
+        return json(await idleSnapshot(env, request, ctx));
       }
 
       if (url.pathname === "/api/incidents/trigger" && request.method === "POST") {
@@ -295,8 +321,11 @@ export default {
           url.searchParams.get("incidentId") ||
           (await control(env).getCurrentIncidentId()) ||
           (await ensureIncident(env, request, { injectFault: false })).incidentId;
+        const snapshot = (await room(env, incidentId).getSnapshot()) as IncidentSnapshot;
         const greeting =
-          "SRE incident commander on the line. Checkout API is the active service. Tell me what you are seeing.";
+          snapshot.status === "recovered" || snapshot.status === "escalated" || snapshot.status === "idle"
+            ? "SRE commander on the line. There is no active incident right now. How can I help?"
+            : "SRE incident commander on the line. Checkout API is the active service. Tell me what you are seeing.";
         return twimlResponse(
           buildConversationRelayTwiml({
             config: { ...config, publicBaseUrl: config.publicBaseUrl || url.origin },

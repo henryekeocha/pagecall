@@ -166,5 +166,5 @@ export function emptyHealth(mode: K8sMode, namespace: string, deployment: string
     warningEvents: [],
     terminatingPods: 0,
   };
-  return { ...health, summary: summarizeHealth(health) };
+  return { ...health, summary: "Cluster status is refreshing." };
 }

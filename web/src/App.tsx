@@ -307,7 +307,10 @@ export default function App() {
                           {toolOutcome(tool.ok, tool.name)} · {tool.latencyMs} ms
                         </span>
                       </div>
-                      <p className="mt-0.5 truncate text-xs text-[var(--muted)]">{compactSummary(tool.summary)}</p>
+                      <div className="mt-0.5 flex items-center justify-between gap-2">
+                        <p className="truncate text-xs text-[var(--muted)]">{compactSummary(tool.summary)}</p>
+                        <span className="shrink-0 text-[11px] uppercase tracking-[0.12em] text-[var(--cyan)]">Details</span>
+                      </div>
                     </summary>
                     <div className="mt-2 space-y-1 border-t border-[var(--line)] pt-2 text-xs text-[var(--muted)]">
                       <p>{tool.name} · {new Date(tool.ts).toLocaleTimeString()}</p>
@@ -425,7 +428,7 @@ export default function App() {
               ConversationRelay Simulator
             </h2>
             <p className="mb-2 text-xs leading-5 text-[var(--muted)]">
-              Review the voice loop without a phone. Scroll this column if the simulator sits below the fold.
+              Review the voice loop without a phone. Connect, send a prompt, then barge in while the commander is speaking.
             </p>
             <label className="sr-only" htmlFor="sim-prompt">
               Simulator prompt

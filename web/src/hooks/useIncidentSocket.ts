@@ -3,6 +3,14 @@ import { fetchCurrent, uiSocketUrl } from "../lib/api";
 import { applyTranscriptEvent, reconcilePartial } from "../lib/transcript";
 import type { IncidentSnapshot, TranscriptTurn, UiEvent } from "../types";
 
+function pollDelay(snapshot: IncidentSnapshot | null): number {
+  if (!snapshot || snapshot.incidentId === "STANDBY") return 12000;
+  if (snapshot.status === "investigating" || snapshot.status === "mitigating" || snapshot.callActive) {
+    return 4000;
+  }
+  return 12000;
+}
+
 export function useIncidentSocket() {
   const [snapshot, setSnapshot] = useState<IncidentSnapshot | null>(null);
   const [connected, setConnected] = useState(false);
@@ -28,8 +36,12 @@ export function useIncidentSocket() {
   useEffect(() => {
     let cancelled = false;
     let retry: number | undefined;
+    let pollTimer: number | undefined;
+    let inFlight = false;
 
     async function boot() {
+      if (inFlight || document.hidden) return;
+      inFlight = true;
       try {
         const current = await fetchCurrent();
         if (cancelled) return;
@@ -38,6 +50,8 @@ export function useIncidentSocket() {
         connect(current.incidentId);
       } catch (err) {
         if (!cancelled) setError(err instanceof Error ? err.message : "Failed to load incident");
+      } finally {
+        inFlight = false;
       }
     }
 
@@ -71,37 +85,57 @@ export function useIncidentSocket() {
           return;
         }
         if (message.type === "tool" || message.type === "guardrail" || message.type === "barge_in") {
-          void fetchCurrent()
-            .then((current) => {
-              if (!cancelled) commitSnapshot(current);
-            })
-            .catch(() => undefined);
+          void poll();
         }
       };
     }
 
-    void boot();
-    const poll = window.setInterval(() => {
-      void fetchCurrent()
-        .then((current) => {
-          commitSnapshot(current);
-          const activeId = current.incidentId;
-          const socket = socketRef.current;
-          const socketUrl = socket?.url ?? "";
-          if (
-            activeId !== "STANDBY" &&
-            (socket?.readyState !== WebSocket.OPEN || !socketUrl.includes(encodeURIComponent(activeId)))
-          ) {
-            connect(activeId);
-          }
-        })
-        .catch(() => undefined);
-    }, 4000);
+    async function poll() {
+      if (cancelled || inFlight || document.hidden) return;
+      inFlight = true;
+      try {
+        const current = await fetchCurrent();
+        if (cancelled) return;
+        commitSnapshot(current);
+        const activeId = current.incidentId;
+        const socket = socketRef.current;
+        const socketUrl = socket?.url ?? "";
+        if (
+          activeId !== "STANDBY" &&
+          (socket?.readyState !== WebSocket.OPEN || !socketUrl.includes(encodeURIComponent(activeId)))
+        ) {
+          connect(activeId);
+        }
+      } catch {
+        // Keep the last snapshot if a poll fails.
+      } finally {
+        inFlight = false;
+      }
+    }
+
+    function schedulePoll() {
+      if (pollTimer) window.clearTimeout(pollTimer);
+      pollTimer = window.setTimeout(() => {
+        void poll().finally(() => {
+          if (!cancelled) schedulePoll();
+        });
+      }, pollDelay(snapshotRef.current));
+    }
+
+    function onVisibility() {
+      if (!document.hidden) void poll();
+    }
+
+    void boot().finally(() => {
+      if (!cancelled) schedulePoll();
+    });
+    document.addEventListener("visibilitychange", onVisibility);
 
     return () => {
       cancelled = true;
-      window.clearInterval(poll);
+      if (pollTimer) window.clearTimeout(pollTimer);
       if (retry) window.clearTimeout(retry);
+      document.removeEventListener("visibilitychange", onVisibility);
       socketRef.current?.close();
     };
   }, []);
