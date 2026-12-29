@@ -9,6 +9,8 @@ export type RelayInbound =
       to?: string;
       direction?: string;
       customParameters?: Record<string, string>;
+      connectionType?: string;
+      reconnectAttempt?: number;
     }
   | { type: "prompt"; voicePrompt: string; lang?: string; last: boolean }
   | {
@@ -46,6 +48,9 @@ export function parseRelayMessage(raw: string): RelayInbound | null {
           to: stringField(parsed.to),
           direction: stringField(parsed.direction),
           customParameters: objectField(parsed.customParameters),
+          connectionType: stringField(parsed.connectionType),
+          reconnectAttempt:
+            typeof parsed.reconnectAttempt === "number" ? parsed.reconnectAttempt : undefined,
         };
       case "prompt":
         return {

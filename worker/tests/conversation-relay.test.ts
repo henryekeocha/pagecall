@@ -124,6 +124,110 @@ describe("ConversationRelay protocol", () => {
     expect(twiml).toContain('interruptible="true"');
     expect(twiml).toContain('url="wss://commander.example.workers.dev/ws/call/INC-1"');
     expect(twiml).toContain("welcomeGreeting=");
+    expect(twiml).toContain('transcriptionProvider="Deepgram"');
+    expect(twiml).toContain('speechModel="flux"');
+    expect(twiml).not.toContain("speechTimeout=");
+    expect(twiml).toContain('eotThreshold="0.7"');
+    expect(twiml).toContain('deepgramSmartFormat="true"');
+    expect(twiml).toContain("checkout-api");
+    expect(twiml).toContain("CrashLoopBackOff");
+    expect(twiml).not.toContain("cut to the chase");
+    expect(twiml).toContain('echoPromptFiltering="true"');
+  });
+
+  it("acknowledges before silent tool calls and keeps sentence spacing", async () => {
+    class ToolThenSpeak implements LlmClient {
+      readonly provider = "demo" as const;
+      hop = 0;
+      async *stream(_request: LlmStreamRequest): AsyncIterable<LlmStreamEvent> {
+        this.hop += 1;
+        if (this.hop === 1) {
+          yield {
+            type: "tool_calls",
+            calls: [{ id: "t1", name: "get_cluster_health", arguments: {} }],
+          };
+          yield { type: "done" };
+          return;
+        }
+        yield { type: "token", token: "Checkout API is healthy." };
+        yield { type: "done" };
+      }
+    }
+    const sent: unknown[] = [];
+    const session = new ConversationSession(new ToolThenSpeak(), hooks(sent));
+    await session.handle({
+      type: "prompt",
+      voicePrompt: "What is the status of checkout-api?",
+      last: true,
+    });
+    expect(spokenRelayText(sent)).toMatch(/Okay|Got it|On it|Alright|I'll check/);
+    expect(spokenRelayText(sent)).toMatch(/Checkout API is healthy/);
+  });
+
+  it("does not say a rollback started when the PIN is wrong", async () => {
+    class BadPinRollback implements LlmClient {
+      readonly provider = "demo" as const;
+      hop = 0;
+      async *stream(_request: LlmStreamRequest): AsyncIterable<LlmStreamEvent> {
+        this.hop += 1;
+        if (this.hop === 1) {
+          yield {
+            type: "tool_calls",
+            calls: [{ id: "r1", name: "rollback_deployment", arguments: { pin: "0000" } }],
+          };
+          yield { type: "done" };
+          return;
+        }
+        yield { type: "token", token: "The PIN did not match. Please say it again." };
+        yield { type: "done" };
+      }
+    }
+    const sent: unknown[] = [];
+    const session = new ConversationSession(new BadPinRollback(), hooks(sent));
+    await session.handle({ type: "setup", callSid: "SIM", from: "+15555550100" });
+    await session.handle({
+      type: "prompt",
+      voicePrompt: "The confirmation PIN is 0000.",
+      last: true,
+    });
+    expect(spokenRelayText(sent)).not.toMatch(/rolling that back now/i);
+    expect(spokenRelayText(sent)).toMatch(/PIN did not match/);
+  });
+
+  it("does not acknowledge a closing thank-you and does not start a health check", async () => {
+    const sent: unknown[] = [];
+    const session = new ConversationSession(new (await import("../src/llm/demo")).DemoSreClient(), hooks(sent));
+    await session.handle({ type: "setup", callSid: "SIM", from: "+15555550100" });
+    await session.handle({
+      type: "prompt",
+      voicePrompt: "Thank you. Alright. Thank you.",
+      last: true,
+    });
+    expect(spokenRelayText(sent)).toMatch(/welcome/i);
+    expect(spokenRelayText(sent)).not.toMatch(/check health/i);
+    expect(spokenRelayText(sent)).not.toMatch(/postmortem/i);
+  });
+
+  it("does not duplicate a completed agent turn when barge-in arrives after speech", async () => {
+    const transcripts: Array<{ text: string; interrupted?: boolean }> = [];
+    const sent: unknown[] = [];
+    const session = new ConversationSession(new ScriptedSpeechClient(["Checkout API is healthy."]), {
+      ...hooks(sent),
+      onTranscript: (_role, text, extra) => {
+        transcripts.push({ text, interrupted: extra?.interrupted });
+      },
+    });
+    await session.handle({
+      type: "prompt",
+      voicePrompt: "status",
+      last: true,
+    });
+    await session.handle({
+      type: "interrupt",
+      utteranceUntilInterrupt: "Checkout API is healthy.",
+      durationUntilInterruptMs: 120,
+    });
+    expect(transcripts.filter((turn) => turn.interrupted)).toHaveLength(0);
   });
 
   it("aborts an in-flight LLM stream on barge-in and records what the caller heard", async () => {
@@ -188,6 +292,20 @@ describe("ConversationRelay protocol", () => {
     expect(sanitizeSpeechDelta(" 3.")).toBe(" 3.");
     expect(sanitizeSpeechDelta("0 o")).toBe("0 o");
     expect(sanitizeSpeechDelta("f 3.")).toBe("f 3.");
+  });
+
+  it("restores a missing space after a spoken sentence boundary", async () => {
+    const sent: unknown[] = [];
+    const session = new ConversationSession(
+      new ScriptedSpeechClient(["The rollback is the safer fix.", "A rollback needs the PIN."]),
+      hooks(sent),
+    );
+    await session.handle({
+      type: "prompt",
+      voicePrompt: "What next?",
+      last: true,
+    });
+    expect(spokenRelayText(sent)).toBe("The rollback is the safer fix. A rollback needs the PIN.");
   });
 
   it("speaks CHECKOUT_DB_DSN as separate words instead of a smashed identifier", async () => {

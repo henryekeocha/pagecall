@@ -82,6 +82,9 @@ describe("Kubernetes API client", () => {
           ],
         });
       }
+      if (url.endsWith("/replicasets")) {
+        return jsonResponse({ items: [] });
+      }
       if (url.endsWith("/events")) {
         return jsonResponse({
           items: [
@@ -115,10 +118,21 @@ describe("Kubernetes API client", () => {
   });
 
   it("rolls back by patching the deployment to the previous ReplicaSet template", async () => {
+    let patched = false;
     const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       if (url.endsWith("/deployments/checkout-api") && (!init?.method || init.method === "GET")) {
-        return jsonResponse(deployment);
+        return jsonResponse(
+          patched
+            ? {
+                ...deployment,
+                metadata: {
+                  ...deployment.metadata,
+                  annotations: { "deployment.kubernetes.io/revision": "3" },
+                },
+              }
+            : deployment,
+        );
       }
       if (url.endsWith("/replicasets")) return jsonResponse(replicaSets);
       if (url.endsWith("/deployments/checkout-api") && init?.method === "PATCH") {
@@ -133,7 +147,13 @@ describe("Kubernetes API client", () => {
         expect(replacement?.value.spec.containers[0]?.image).toBe("checkout-api:v1.4.2");
         expect(replacement?.value.spec.containers[0]?.command).toBeUndefined();
         expect(replacement?.value.metadata.labels["pod-template-hash"]).toBeUndefined();
-        return jsonResponse({ ok: true });
+        patched = true;
+        return jsonResponse({
+          metadata: {
+            name: "checkout-api",
+            annotations: { "deployment.kubernetes.io/revision": "3" },
+          },
+        });
       }
       return jsonResponse({ message: url }, 404);
     });
@@ -146,7 +166,9 @@ describe("Kubernetes API client", () => {
       fetchImpl: fetchImpl as unknown as typeof fetch,
     });
     const result = await client.rollback("checkout-api");
-    expect(result.revision).toBe("1");
+    expect(result.revision).toBe("3");
+    expect(result.summary).toMatch(/Kubernetes assigned new revision 3/);
+    expect(result.summary).toMatch(/revision 1 template/);
     const patchCall = fetchImpl.mock.calls.find((call) => (call[1] as RequestInit | undefined)?.method === "PATCH");
     expect(patchCall).toBeTruthy();
     expect((patchCall?.[1] as RequestInit).headers).toBeTruthy();

@@ -1,11 +1,19 @@
 import type { AppConfig } from "../config";
 import { resolveFetch, type FetchImpl } from "../fetch";
+import {
+  friendlyK8sError,
+  isRetryableK8sError,
+  K8S_RETRY_LIMIT,
+  withTimeout,
+} from "./timeout";
 import type { ClusterHealth, DeployHistory, DeployRevision } from "../types";
 import {
   containerImage,
+  currentReplicaSet,
   ownedByDeployment,
   podView,
   replicaRevision,
+  selectCurrentPods,
   summarizeDeploys,
   summarizeHealth,
   summarizeLogs,
@@ -49,11 +57,27 @@ export class K8sClient implements ClusterClient {
   }
 
   async request<T>(path: string, init: RequestInit = {}): Promise<T> {
+    let lastError: unknown;
+    for (let attempt = 0; attempt <= K8S_RETRY_LIMIT; attempt += 1) {
+      try {
+        return await this.requestOnce<T>(path, init);
+      } catch (error) {
+        lastError = error;
+        if (attempt >= K8S_RETRY_LIMIT || !isRetryableK8sError(error)) break;
+      }
+    }
+    if (lastError instanceof K8sApiError) throw lastError;
+    throw new Error(friendlyK8sError(lastError));
+  }
+
+  private async requestOnce<T>(path: string, init: RequestInit = {}): Promise<T> {
     const headers = new Headers(init.headers);
     headers.set("Authorization", `Bearer ${this.options.token}`);
     if (!headers.has("Accept")) headers.set("Accept", "application/json");
     const doFetch = this.fetchImpl;
-    const response = await doFetch(this.url(path), { ...init, headers });
+    const response = await withTimeout((signal) =>
+      doFetch(this.url(path), { ...init, headers, signal }),
+    );
     if (!response.ok) {
       const text = await response.text();
       throw new K8sApiError(
@@ -114,26 +138,44 @@ export class K8sClient implements ClusterClient {
 
   async getHealth(deployment?: string): Promise<ClusterHealth> {
     const name = this.deployName(deployment);
-    const [dep, pods, events] = await Promise.all([
+    const [dep, pods, events, replicaSets] = await Promise.all([
       this.getDeployment(name),
       this.listPods(name),
       this.listEvents(),
+      this.listReplicaSets(),
     ]);
-    const views = pods.map(podView);
+    const replicaSet = currentReplicaSet(dep, replicaSets);
+    const selected = selectCurrentPods(pods, replicaSet);
+    const views = selected.current.map(podView);
+    const olderServing = pods
+      .filter((pod) => !selected.current.includes(pod) && !selected.terminating.includes(pod))
+      .map(podView);
+    const terminatingViews = selected.terminating.map(podView);
     const desired = dep.spec?.replicas ?? 0;
-    const ready = dep.status?.readyReplicas ?? views.filter((pod) => pod.ready).length;
+    const ready = views.filter((pod) => pod.ready).length;
+    const serving = [...views, ...olderServing].filter((pod) => pod.ready).length;
     const health: Omit<ClusterHealth, "summary"> = {
       mode: "live",
       namespace: this.ns(),
       deployment: name,
       desiredReplicas: desired,
       readyReplicas: ready,
-      availableReplicas: dep.status?.availableReplicas ?? ready,
+      availableReplicas: dep.status?.availableReplicas ?? serving,
       revision: replicaRevision(dep.metadata),
       image: containerImage(dep.spec?.template),
-      healthy: desired > 0 && ready === desired && views.every((pod) => pod.ready),
-      pods: views,
-      warningEvents: warningEventLines(events, name),
+      healthy:
+        desired > 0 &&
+        ready === desired &&
+        views.length >= desired &&
+        views.every((pod) => pod.ready),
+      pods: [...views, ...olderServing, ...terminatingViews],
+      warningEvents: warningEventLines(
+        events,
+        name,
+        [...views, ...olderServing].map((pod) => pod.name),
+      ),
+      terminatingPods: terminatingViews.length,
+      servingReplicas: serving,
     };
     return { ...health, summary: summarizeHealth(health) };
   }
@@ -165,29 +207,37 @@ export class K8sClient implements ClusterClient {
   }
 
   async readErrorLogs(deployment?: string): Promise<{ summary: string; lines: string[] }> {
-    const pods = await this.listPods(deployment);
-    const unhealthy = pods.filter((pod) => {
+    const name = this.deployName(deployment);
+    const [pods, replicaSets, dep] = await Promise.all([
+      this.listPods(name),
+      this.listReplicaSets(),
+      this.getDeployment(name),
+    ]);
+    const selected = selectCurrentPods(pods, currentReplicaSet(dep, replicaSets));
+    const pool = selected.current.length ? selected.current : pods;
+    const unhealthy = pool.filter((pod) => {
       const view = podView(pod);
       return !view.ready || view.restarts > 0 || view.phase !== "Running";
     });
-    const targets = (unhealthy.length ? unhealthy : pods).slice(0, 3);
-    const lines: string[] = [];
-    for (const pod of targets) {
-      const name = pod.metadata?.name;
-      if (!name) continue;
-      try {
-        const log = await this.readPodLog(name);
-        for (const line of log.split("\n")) {
-          if (/error|fatal|panic|fail|exception|crash/i.test(line)) {
-            lines.push(`${name}: ${line.trim()}`);
-          }
+    const targets = (unhealthy.length ? unhealthy : pool).slice(0, 3);
+    const chunks = await Promise.all(
+      targets.map(async (pod) => {
+        const podName = pod.metadata?.name;
+        if (!podName) return [] as string[];
+        try {
+          const log = await this.readPodLog(podName);
+          return log
+            .split("\n")
+            .filter((line) => /error|fatal|panic|fail|exception|crash/i.test(line))
+            .map((line) => `${podName}: ${line.trim()}`);
+        } catch (error) {
+          return [
+            `${podName}: unable to read logs (${error instanceof Error ? error.message : "unknown error"})`,
+          ];
         }
-      } catch (error) {
-        lines.push(
-          `${name}: unable to read logs (${error instanceof Error ? error.message : "unknown error"})`,
-        );
-      }
-    }
+      }),
+    );
+    const lines = chunks.flat();
     return { summary: summarizeLogs(lines), lines: lines.slice(0, 20) };
   }
 
@@ -254,10 +304,12 @@ export class K8sClient implements ClusterClient {
         body: JSON.stringify(operations),
       },
     );
-    const revision = replicaRevision(previous.metadata);
+    const restored = replicaRevision(previous.metadata);
+    const updated = await this.getDeployment(name);
+    const assigned = replicaRevision(updated.metadata);
     return {
-      revision,
-      summary: `Patched ${name} back to ReplicaSet revision ${revision}. Watch ready replicas climb as pods restart.`,
+      revision: assigned,
+      summary: `Restored the revision ${restored} template. Kubernetes assigned new revision ${assigned} for that rollback. Watch ready replicas climb as pods restart.`,
     };
   }
 
@@ -303,6 +355,10 @@ export class K8sClient implements ClusterClient {
                   "-c",
                   "echo 'FATAL: missing required environment variable CHECKOUT_DB_DSN' >&2; echo 'panic: checkout-api cannot open database connection pool' >&2; exit 1",
                 ],
+                resources: {
+                  requests: { cpu: "5m", memory: "8Mi" },
+                  limits: { cpu: "25m", memory: "16Mi" },
+                },
               },
             ],
           },
@@ -338,9 +394,16 @@ export class K8sClient implements ClusterClient {
                 command: null,
                 args: null,
                 ports: [{ containerPort: 80 }],
+                resources: {
+                  requests: { cpu: "5m", memory: "16Mi" },
+                  limits: { cpu: "50m", memory: "32Mi" },
+                },
                 readinessProbe: {
                   httpGet: { path: "/", port: 80 },
                   periodSeconds: 5,
+                  timeoutSeconds: 3,
+                  failureThreshold: 3,
+                  initialDelaySeconds: 2,
                 },
               },
             ],

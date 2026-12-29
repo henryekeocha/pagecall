@@ -68,16 +68,33 @@ export class CallerMemory extends DurableObject<Env> {
   }
 
   async recordIncident(item: CallerHistoryItem): Promise<CallerProfile> {
-    this.ctx.storage.sql.exec(
-      `INSERT INTO history (incident_id, started_at, ended_at, service, summary, outcome)
-       VALUES (?, ?, ?, ?, ?, ?)`,
-      item.incidentId,
-      item.startedAt,
-      item.endedAt,
-      item.service,
-      item.summary,
-      item.outcome,
-    );
+    const existing = this.ctx.storage.sql
+      .exec<{ id: number }>("SELECT id FROM history WHERE incident_id = ? ORDER BY id DESC LIMIT 1", item.incidentId)
+      .toArray()[0];
+    if (existing) {
+      this.ctx.storage.sql.exec(
+        `UPDATE history
+         SET started_at = ?, ended_at = ?, service = ?, summary = ?, outcome = ?
+         WHERE id = ?`,
+        item.startedAt,
+        item.endedAt,
+        item.service,
+        item.summary,
+        item.outcome,
+        existing.id,
+      );
+    } else {
+      this.ctx.storage.sql.exec(
+        `INSERT INTO history (incident_id, started_at, ended_at, service, summary, outcome)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+        item.incidentId,
+        item.startedAt,
+        item.endedAt,
+        item.service,
+        item.summary,
+        item.outcome,
+      );
+    }
     const phone = this.ctx.id.name ?? "unknown";
     this.ctx.storage.sql.exec(
       `INSERT INTO profile (phone, last_incident_id, last_service, last_summary, updated_at)

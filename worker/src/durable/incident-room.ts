@@ -3,6 +3,8 @@ import { loadConfig, type AppConfig } from "../config";
 import type { Env } from "../env";
 import { json } from "../http";
 import { createClusterClient } from "../k8s/factory";
+import { emptyHealth } from "../k8s/summarize";
+import { friendlyK8sError } from "../k8s/timeout";
 import { createLlmClient } from "../llm/factory";
 import { buildSystemPrompt } from "../llm/prompt";
 import { formatCallerContext } from "../memory/format";
@@ -34,9 +36,13 @@ interface InitPayload {
   injectFault: boolean;
 }
 
+const CLUSTER_CACHE_MS = 4000;
+const CLUSTER_REFRESH_ALARM_MS = 8000;
+
 export class IncidentRoom extends DurableObject<Env> {
   private session: ConversationSession | null = null;
   private callSocket: WebSocket | null = null;
+  private clusterRefresh: Promise<void> | null = null;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -114,6 +120,16 @@ export class IncidentRoom extends DurableObject<Env> {
     this.setMeta("callStartedAt", "");
     this.setMeta("escalation", "");
     this.setMeta("postmortem", "");
+    this.setMeta("seenUnhealthy", payload.injectFault ? "false" : "");
+    this.setMeta("callClosedFor", "");
+    this.setMeta("callerOutcomeKey", "");
+    this.setMeta("lastCallerText", "");
+    this.setMeta("lastAgentText", "");
+    this.setMeta("clusterCache", "");
+    this.setMeta("deployCache", "");
+    this.setMeta("clusterFetchedAt", "");
+    this.setMeta("clusterError", "");
+    this.session?.clearSpoken();
     this.ctx.storage.sql.exec("DELETE FROM transcripts");
     this.ctx.storage.sql.exec("DELETE FROM tools");
     this.ctx.storage.sql.exec("DELETE FROM guardrails");
@@ -122,18 +138,39 @@ export class IncidentRoom extends DurableObject<Env> {
       : `Incident room ${payload.incidentId} is standing by.`);
     const snapshot = await this.getSnapshot();
     this.broadcast({ type: "snapshot", payload: snapshot });
+    if (payload.injectFault) await this.scheduleNextAlarm();
     return snapshot;
   }
 
   async getSnapshot(): Promise<IncidentSnapshot> {
     const config = this.config();
-    const clusterClient = await createClusterClient(this.env, config);
-    const cluster = await clusterClient.getHealth(config.k8sDeployment);
-    const deploys = await clusterClient.inspectDeploys(config.k8sDeployment);
+    const cluster = this.readStoredCluster() ?? {
+      ...emptyHealth(config.k8sMode, config.k8sNamespace, config.k8sDeployment),
+    };
+    const deploys = this.readStoredDeploys() ?? {
+      deployment: config.k8sDeployment,
+      revisions: [],
+      summary: "Rollout history is refreshing.",
+    };
+    this.scheduleClusterRefresh();
     const startedAt = numberOrNull(this.meta("startedAt"));
     const recoveredAt = numberOrNull(this.meta("recoveredAt"));
     let status = (this.meta("status") as IncidentStatus | null) ?? "idle";
-    if (cluster.healthy && (status === "investigating" || status === "mitigating")) {
+    const clusterReady = Boolean(this.meta("clusterFetchedAt"));
+    if (
+      clusterReady &&
+      !cluster.healthy &&
+      (status === "investigating" || status === "mitigating" || status === "idle")
+    ) {
+      this.setMeta("seenUnhealthy", "true");
+    }
+    const seenUnhealthy = this.meta("seenUnhealthy") === "true";
+    if (
+      clusterReady &&
+      cluster.healthy &&
+      seenUnhealthy &&
+      (status === "investigating" || status === "mitigating")
+    ) {
       status = "recovered";
       this.setMeta("status", "recovered");
       if (!recoveredAt) this.setMeta("recoveredAt", String(Date.now()));
@@ -161,13 +198,15 @@ export class IncidentRoom extends DurableObject<Env> {
       deploys,
       escalation: parseJson<EscalationRecord>(this.meta("escalation")),
       postmortem: parseJson<PostmortemRecord>(this.meta("postmortem")),
-      spokenPreview: this.session?.spokenText ?? "",
+      spokenPreview:
+        this.meta("callActive") === "true" ? (this.session?.spokenText ?? "") : "",
     };
   }
 
   async markInvestigating(reason: string): Promise<void> {
     this.setMeta("status", "investigating");
     this.setMeta("recoveredAt", "");
+    this.setMeta("seenUnhealthy", "false");
     if (!this.meta("startedAt")) this.setMeta("startedAt", String(Date.now()));
     await this.addTranscript("system", reason);
     this.broadcast({ type: "status", payload: await this.getSnapshot() });
@@ -182,7 +221,11 @@ export class IncidentRoom extends DurableObject<Env> {
   }
 
   async closeCall(reason: string): Promise<void> {
+    const callSid = this.meta("callSid") || "unknown";
+    const alreadyClosed =
+      this.meta("callActive") !== "true" && this.meta("callClosedFor") === callSid;
     this.session?.abortInFlight(reason);
+    this.session?.clearSpoken();
     this.setMeta("callActive", "false");
     if (this.callSocket) {
       try {
@@ -192,8 +235,13 @@ export class IncidentRoom extends DurableObject<Env> {
       }
       this.callSocket = null;
     }
-    await this.addTranscript("system", `Call closed: ${reason}`);
-    await this.persistCallerOutcome(reason);
+    if (alreadyClosed) {
+      this.broadcast({ type: "status", payload: await this.getSnapshot() });
+      return;
+    }
+    this.setMeta("callClosedFor", callSid);
+    await this.addTranscript("system", `Call closed: ${humanCloseReason(reason)}`);
+    await this.persistCallerOutcome(humanCloseReason(reason));
     this.broadcast({ type: "status", payload: await this.getSnapshot() });
   }
 
@@ -208,9 +256,88 @@ export class IncidentRoom extends DurableObject<Env> {
       return;
     }
     if (this.meta("status") === "investigating" || this.meta("status") === "mitigating") {
+      await this.refreshCluster();
       this.broadcast({ type: "cluster", payload: await this.getSnapshot() });
-      await this.ctx.storage.setAlarm(Date.now() + 4000);
+      await this.scheduleNextAlarm();
     }
+  }
+
+  private readStoredCluster(): IncidentSnapshot["cluster"] | null {
+    return parseJson<IncidentSnapshot["cluster"]>(this.meta("clusterCache"));
+  }
+
+  private readStoredDeploys(): IncidentSnapshot["deploys"] | null {
+    return parseJson<IncidentSnapshot["deploys"]>(this.meta("deployCache"));
+  }
+
+  private scheduleClusterRefresh(force = false): void {
+    const fetchedAt = numberOrNull(this.meta("clusterFetchedAt")) ?? 0;
+    if (!force && Date.now() - fetchedAt < CLUSTER_CACHE_MS) return;
+    this.ctx.waitUntil(this.refreshCluster());
+  }
+
+  private async refreshCluster(): Promise<void> {
+    if (this.clusterRefresh) return this.clusterRefresh;
+    this.clusterRefresh = this.refreshClusterOnce().finally(() => {
+      this.clusterRefresh = null;
+    });
+    return this.clusterRefresh;
+  }
+
+  private async refreshClusterOnce(): Promise<void> {
+    const config = this.config();
+    try {
+      const client = await createClusterClient(this.env, config);
+      const [cluster, deploys] = await Promise.all([
+        client.getHealth(config.k8sDeployment),
+        client.inspectDeploys(config.k8sDeployment),
+      ]);
+      this.setMeta("clusterCache", JSON.stringify(cluster));
+      this.setMeta("deployCache", JSON.stringify(deploys));
+      this.setMeta("clusterFetchedAt", String(Date.now()));
+      this.setMeta("clusterError", "");
+      let status = (this.meta("status") as IncidentStatus | null) ?? "idle";
+      if (!cluster.healthy && (status === "investigating" || status === "mitigating" || status === "idle")) {
+        this.setMeta("seenUnhealthy", "true");
+      }
+      if (
+        cluster.healthy &&
+        this.meta("seenUnhealthy") === "true" &&
+        (status === "investigating" || status === "mitigating")
+      ) {
+        this.setMeta("status", "recovered");
+        if (!this.meta("recoveredAt")) this.setMeta("recoveredAt", String(Date.now()));
+      }
+      this.broadcast({ type: "cluster", payload: await this.getSnapshot() });
+    } catch (error) {
+      const summary = friendlyK8sError(error);
+      const previous = this.readStoredCluster();
+      if (previous) {
+        this.setMeta("clusterCache", JSON.stringify({ ...previous, summary }));
+      } else {
+        const health = emptyHealth(config.k8sMode, config.k8sNamespace, config.k8sDeployment);
+        health.summary = summary;
+        this.setMeta("clusterCache", JSON.stringify(health));
+      }
+      this.setMeta("clusterError", summary);
+      this.setMeta("clusterFetchedAt", String(Date.now()));
+      this.broadcast({ type: "cluster", payload: await this.getSnapshot() });
+    }
+  }
+
+  private async scheduleNextAlarm(): Promise<void> {
+    const config = this.config();
+    const callStartedAt = numberOrNull(this.meta("callStartedAt"));
+    const callDeadline =
+      this.meta("callActive") === "true" && callStartedAt
+        ? callStartedAt + config.maxCallDurationSec * 1000
+        : null;
+    const refreshAt =
+      this.meta("status") === "investigating" || this.meta("status") === "mitigating"
+        ? Date.now() + CLUSTER_REFRESH_ALARM_MS
+        : null;
+    const next = [callDeadline, refreshAt].filter((value): value is number => Boolean(value)).sort((a, b) => a - b)[0];
+    if (next) await this.ctx.storage.setAlarm(next);
   }
 
   async fetch(request: Request): Promise<Response> {
@@ -257,9 +384,13 @@ export class IncidentRoom extends DurableObject<Env> {
     const attachment = ws.deserializeAttachment() as SocketAttachment | null;
     if (attachment?.role === "call" || attachment?.role === "sim") {
       this.session?.abortInFlight("socket-close");
+      this.session?.clearSpoken();
+      const wasActive = this.meta("callActive") === "true";
       this.setMeta("callActive", "false");
       this.callSocket = null;
-      await this.persistCallerOutcome(reason || "socket closed");
+      if (wasActive) {
+        await this.persistCallerOutcome("call ended");
+      }
     }
     if (code >= 1000 && code < 5000 && ![1004, 1005, 1006, 1015].includes(code)) {
       ws.close(code, reason);
@@ -278,8 +409,9 @@ export class IncidentRoom extends DurableObject<Env> {
     const llm = createLlmClient(config);
     this.session = new ConversationSession(llm, {
       sendRelay: (payload) => {
+        const socket = this.callSocket ?? ws;
         try {
-          ws.send(JSON.stringify(payload));
+          socket.send(JSON.stringify(payload));
         } catch {
           // Call socket closed mid-turn.
         }
@@ -313,6 +445,8 @@ export class IncidentRoom extends DurableObject<Env> {
           });
           return;
         }
+        if (role === "caller") this.setMeta("lastCallerText", text);
+        if (role === "agent" && !extra?.partial) this.setMeta("lastAgentText", text);
         await this.addTranscript(role, text, extra?.interrupted);
       },
       onBargeIn: async (heard) => {
@@ -337,28 +471,37 @@ export class IncidentRoom extends DurableObject<Env> {
         );
         if (event.name === "rollback_deployment" && event.ok) {
           this.setMeta("status", "mitigating");
-          const health = await (await createClusterClient(this.env, this.config())).getHealth();
-          if (health.healthy) {
+          await this.refreshCluster();
+          const health = this.readStoredCluster();
+          if (health?.healthy) {
             this.setMeta("status", "recovered");
             this.setMeta("recoveredAt", String(Date.now()));
             await this.persistCallerOutcome("recovered");
           }
+        } else {
+          this.scheduleClusterRefresh(true);
         }
         this.broadcast({ type: "tool", payload: record });
         this.broadcast({ type: "cluster", payload: await this.getSnapshot() });
       },
       onSetup: async (message) => {
+        const reconnect = message.connectionType === "reconnect";
         this.setMeta("callActive", "true");
         this.setMeta("callSid", message.callSid ?? "");
         this.setMeta("callerPhone", message.from ?? "");
-        this.setMeta("callStartedAt", String(Date.now()));
+        if (!this.meta("callStartedAt")) this.setMeta("callStartedAt", String(Date.now()));
+        this.setMeta("callClosedFor", "");
         if (this.meta("status") === "idle") this.setMeta("status", "investigating");
-        await this.ctx.storage.setAlarm(Date.now() + config.maxCallDurationSec * 1000);
-        await this.addTranscript(
-          "system",
-          `Call connected from ${message.from ?? "unknown caller"}.`,
-        );
-        if (message.from) {
+        await this.scheduleNextAlarm();
+        if (!reconnect) {
+          await this.addTranscript(
+            "system",
+            `Call connected from ${message.from ?? "unknown caller"}.`,
+          );
+        } else {
+          await this.addTranscript("system", "Call reconnected.");
+        }
+        if (message.from && !reconnect) {
           const memory = this.env.CALLER_MEMORY.get(
             this.env.CALLER_MEMORY.idFromName(message.from),
           ) as DurableObjectStub<CallerMemory>;
@@ -388,6 +531,8 @@ export class IncidentRoom extends DurableObject<Env> {
         },
         defaultDeployment: this.config().k8sDeployment,
         callerPhone: emptyToNull(this.meta("callerPhone")),
+        lastCallerText: this.meta("lastCallerText"),
+        previousAgentText: this.meta("lastAgentText"),
         sendPostmortem: async (summary) => this.sendPostmortem(summary),
         onGuardrail: async (event) => {
           const record: GuardrailEvent = {
@@ -423,7 +568,6 @@ export class IncidentRoom extends DurableObject<Env> {
         buildSystemPrompt({
           incidentId: this.meta("incidentId") ?? "unknown",
           service: this.meta("service") ?? this.config().k8sDeployment,
-          pinHint: this.meta("pin") ?? "unknown",
           callerContext: this.readTranscripts()
             .filter((turn) => turn.role === "system")
             .map((turn) => turn.text)
@@ -487,13 +631,15 @@ export class IncidentRoom extends DurableObject<Env> {
       this.env.CALLER_MEMORY.idFromName(phone),
     ) as DurableObjectStub<CallerMemory>;
     const snapshot = await this.getSnapshot();
+    const key = `${incidentId}:${this.meta("callSid") || "none"}:${snapshot.status}`;
+    this.setMeta("callerOutcomeKey", key);
     await memory.recordIncident({
       incidentId,
       startedAt: snapshot.startedAt ?? Date.now(),
       endedAt: Date.now(),
       service: snapshot.service,
       summary: snapshot.cluster.summary,
-      outcome: snapshot.status === "recovered" ? "recovered" : outcome,
+      outcome: humanOutcome(snapshot.status, outcome),
     });
   }
 
@@ -604,6 +750,20 @@ function numberOrNull(value: string | null): number | null {
 
 function emptyToNull(value: string | null): string | null {
   return value ? value : null;
+}
+
+function humanCloseReason(reason: string): string {
+  if (/twilio status completed/i.test(reason)) return "call completed";
+  if (/twilio status/i.test(reason)) return reason.replace(/^twilio status /i, "call ");
+  if (/websocket|socket/i.test(reason)) return "call ended";
+  return reason;
+}
+
+function humanOutcome(status: string, outcome: string): string {
+  if (status === "recovered") return "recovered";
+  if (status === "escalated") return "handoff recorded in the War Room";
+  if (/websocket|socket|twilio status/i.test(outcome)) return "call ended";
+  return outcome || "call ended";
 }
 
 function parseJson<T>(value: string | null): T | null {

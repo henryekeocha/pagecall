@@ -64,6 +64,14 @@ export class ControlPlane extends DurableObject<Env> {
     this.putKv("sandbox", JSON.stringify(cluster));
   }
 
+  async getIdleClusterCache(): Promise<string> {
+    return this.getKv("idleClusterCache") ?? "";
+  }
+
+  async setIdleClusterCache(cluster: unknown, deploys: unknown): Promise<void> {
+    this.putKv("idleClusterCache", JSON.stringify({ ts: Date.now(), cluster, deploys }));
+  }
+
   async checkRateLimit(
     bucket: string,
     limit: number,

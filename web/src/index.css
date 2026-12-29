@@ -22,10 +22,12 @@ html,
 body,
 #root {
   min-height: 100%;
+  min-height: 100dvh;
 }
 
 body {
   margin: 0;
+  overflow-x: hidden;
   background:
     radial-gradient(1200px 500px at 10% -10%, rgba(92, 200, 255, 0.08), transparent 50%),
     radial-gradient(900px 400px at 100% 0%, rgba(240, 180, 41, 0.08), transparent 45%),
@@ -35,10 +37,139 @@ body {
 }
 
 button,
-input {
+input,
+textarea {
   font: inherit;
 }
 
 .mono {
   font-family: "IBM Plex Mono", ui-monospace, monospace;
+}
+
+.wrap-anywhere {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.war-room {
+  min-height: 100dvh;
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  padding: 0.75rem;
+}
+
+.war-grid {
+  display: grid;
+  gap: 1rem;
+  min-width: 0;
+  align-items: stretch;
+}
+
+.panel {
+  min-width: 0;
+  border: 1px solid var(--line);
+  background: color-mix(in srgb, var(--panel) 92%, transparent);
+  border-radius: 1rem;
+}
+
+.scroll-pane {
+  min-width: 0;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.pod-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.pod-row span:last-child {
+  white-space: nowrap;
+}
+
+@media (min-width: 768px) {
+  .war-grid {
+    grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.95fr);
+  }
+
+  .span-full {
+    grid-column: 1 / -1;
+  }
+}
+
+@media (min-width: 1280px) {
+  .war-room {
+    height: 100dvh;
+    overflow: hidden;
+    padding: 0.85rem 1.1rem;
+  }
+
+  .war-grid {
+    flex: 1;
+    min-height: 0;
+    grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr) minmax(0, 0.9fr);
+  }
+
+  .span-full {
+    grid-column: auto;
+  }
+
+  .war-col {
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 1rem;
+    overflow-x: hidden;
+    overflow-y: auto;
+  }
+
+  .audit-panel,
+  .cluster-panel {
+    flex: 1 1 0;
+    min-height: 12rem;
+    overflow: hidden;
+  }
+
+  .cluster-panel {
+    overflow: auto;
+  }
+
+  .fill-pane {
+    flex: 1;
+    min-height: 0;
+  }
+
+  .audit-pane,
+  .transcript-pane {
+    min-height: 16rem;
+  }
+}
+
+@media (min-width: 768px) and (max-width: 1279px) {
+  .war-grid > .panel,
+  .war-grid > .war-col {
+    min-height: 28rem;
+  }
+
+  .transcript-pane {
+    min-height: 22rem;
+    max-height: none;
+  }
+}
+
+@media (max-width: 767px) {
+  .transcript-pane {
+    max-height: none;
+  }
+}
+
+@media (max-width: 767px) {
+  .pod-row {
+    flex-direction: column;
+    align-items: flex-start;
+  }
 }

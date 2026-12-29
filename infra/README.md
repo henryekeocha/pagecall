@@ -25,6 +25,8 @@ The module creates one small VM, installs k3s, applies:
 
 The Kubernetes API stays on localhost:6443. Caddy terminates public HTTPS on `api_hostname` with a Let's Encrypt certificate so the Cloudflare Worker can verify TLS. Port 6443 is not opened on the firewall. The Worker still authenticates with the `pagecall` ServiceAccount token.
 
+On an existing 1 GB VM, disable `metrics-server` and `local-storage` in the k3s config and restart k3s. Do not re-apply this module just for that change, because a new apply can recreate the droplet.
+
 ## Apply later
 
 These commands create billable cloud resources. Skip them until you are ready.

@@ -38,20 +38,24 @@ describe("speech sanitizer and postmortem prompt", () => {
     const prompt = buildSystemPrompt({
       incidentId: "INC-1",
       service: "checkout-api",
-      pinHint: "1234",
       postmortemSmsEnabled: false,
     });
-    expect(prompt).toMatch(/log the structured postmortem summary in the War Room/);
+    expect(prompt).toMatch(/log_postmortem/);
     expect(prompt).toMatch(/Do not mention text messages, SMS/);
     expect(prompt).toMatch(/do not suggest escalation/);
+    expect(prompt).toMatch(/cannot page a person directly yet|Never say a human commander has taken the incident/);
+    expect(prompt).toMatch(/short natural goodbye/);
     expect(prompt).not.toMatch(/offer a short postmortem SMS/);
+    expect(prompt).not.toMatch(/1234/);
+    expect(prompt).toMatch(/Never use template labels/);
+    expect(prompt).toMatch(/Do not apologize for being interrupted/);
+    expect(prompt).toMatch(/run the tool in the same turn/);
   });
 
   it("keeps the SMS offer when postmortem delivery is enabled", () => {
     const prompt = buildSystemPrompt({
       incidentId: "INC-1",
       service: "checkout-api",
-      pinHint: "1234",
       postmortemSmsEnabled: true,
     });
     expect(prompt).toMatch(/offer a short postmortem SMS/);
@@ -59,13 +63,13 @@ describe("speech sanitizer and postmortem prompt", () => {
 
   it("describes the postmortem tool without SMS when delivery is disabled", () => {
     const disabled = toolDefinitions({ postmortemSmsEnabled: false }).find(
-      (tool) => tool.name === "send_postmortem_sms",
+      (tool) => tool.name === "log_postmortem",
     );
     const enabled = openaiTools({ postmortemSmsEnabled: true }).find(
       (tool) => tool.function.name === "send_postmortem_sms",
     );
     const anthropic = anthropicTools({ postmortemSmsEnabled: false }).find(
-      (tool) => tool.name === "send_postmortem_sms",
+      (tool) => tool.name === "log_postmortem",
     );
     expect(disabled?.description).toMatch(/War Room/);
     expect(disabled?.description).toMatch(/Do not mention SMS/);

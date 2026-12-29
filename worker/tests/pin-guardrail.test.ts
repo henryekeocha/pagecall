@@ -30,6 +30,9 @@ describe("verbal PIN guardrail", () => {
     expect(extractPin("the pin is 4 8 2 1")).toBe("4821");
     expect(extractPin("four eight two one")).toBe("4821");
     expect(extractPin("4821")).toBe("4821");
+    expect(extractPin("7 5 2 6")).toBe("7526");
+    expect(extractPin("seven five two six")).toBe("7526");
+    expect(extractPin("7-5-2-6")).toBe("7526");
   });
 
   it("rejects a missing PIN", () => {
