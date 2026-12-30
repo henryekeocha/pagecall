@@ -412,7 +412,7 @@ describe("ConversationRelay protocol", () => {
     const transcripts: Array<{ text: string; interrupted?: boolean; partial?: boolean }> = [];
     const sent: unknown[] = [];
     const session = new ConversationSession(
-      new ScriptedSpeechClient(["I'll check the logs. One new pod is crash looping."]),
+      new ScriptedSpeechClient(["The logs are in. One new pod is crash looping."]),
       {
         ...hooks(sent),
         onTranscript: (role, text, extra) => {
@@ -428,7 +428,7 @@ describe("ConversationRelay protocol", () => {
     });
     const finals = transcripts.filter((turn) => turn.text && !turn.partial);
     expect(finals.at(-1)).toMatchObject({
-      text: "I'll check the logs. One new pod is crash looping.",
+      text: "The logs are in. One new pod is crash looping.",
       interrupted: true,
     });
   });
@@ -554,6 +554,73 @@ describe("ConversationRelay protocol", () => {
     expect(transcripts.at(-1)).toBe(spoken);
   });
 
+  it("streams a capped reply without a model holding opener", async () => {
+    class LongReply implements LlmClient {
+      readonly provider = "anthropic" as const;
+      async *stream(_request: LlmStreamRequest): AsyncIterable<LlmStreamEvent> {
+        const reply =
+          "Give me a second. Checkout-api revision 65 is the bad rollout. It's running a busybox image instead of the nginx image from revision 64, and it's missing the checkout DB DSN variable, so the new pod crashes on startup. I recommend rolling back to revision 64.";
+        for (const token of reply.split(/(\s+)/)) yield { type: "token", token };
+        yield { type: "done" };
+      }
+    }
+    const transcripts: string[] = [];
+    const sent: unknown[] = [];
+    const session = new ConversationSession(new LongReply(), {
+      ...hooks(sent),
+      onTranscript: (role, text, extra) => {
+        if (role === "agent" && text && !extra?.partial) transcripts.push(text);
+      },
+    });
+    await session.handle({ type: "setup", callSid: "SIM", from: "+15555550100" });
+    await session.handle({ type: "prompt", voicePrompt: "What is going on with checkout-api?", last: true });
+    const spoken = spokenRelayText(sent).replace(/\s+/g, " ").trim();
+    const sentences = spoken.split(/(?<=[.!?])\s+/).filter(Boolean);
+    const words = spoken.split(/\s+/).filter(Boolean);
+    expect(spoken).toBe(transcripts.at(-1));
+    expect(spoken).not.toMatch(/Give me a second/i);
+    expect(sentences.length).toBeLessThanOrEqual(2);
+    expect(words.length).toBeLessThanOrEqual(35);
+    expect(spoken).toMatch(/revision 65 is the bad rollout/i);
+  });
+
+  it("does not append tokens from an aborted generation after an interrupt", async () => {
+    class LateTokenClient implements LlmClient {
+      readonly provider = "anthropic" as const;
+      async *stream(request: LlmStreamRequest): AsyncIterable<LlmStreamEvent> {
+        yield { type: "token", token: "The panic happens when it tries to open the database connection pool." };
+        await new Promise((resolve) => setTimeout(resolve, 40));
+        yield { type: "token", token: "27 alpine image." };
+        if (request.signal?.aborted) return;
+        yield { type: "done" };
+      }
+    }
+    const transcripts: string[] = [];
+    const sent: unknown[] = [];
+    const session = new ConversationSession(new LateTokenClient(), {
+      ...hooks(sent),
+      onTranscript: (role, text, extra) => {
+        if (role === "agent" && text && !extra?.partial) transcripts.push(text);
+      },
+    });
+    await session.handle({ type: "setup", callSid: "SIM", from: "+15555550100" });
+    const turn = session.handle({
+      type: "prompt",
+      voicePrompt: "Tell me everything you know about this incident.",
+      last: true,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    await session.handle({
+      type: "interrupt",
+      utteranceUntilInterrupt: "The panic happens when it tries to open the database connection pool.",
+      durationUntilInterruptMs: 800,
+    });
+    await turn;
+    const spoken = `${spokenRelayText(sent)} ${transcripts.join(" ")}`;
+    expect(spoken).not.toContain("pool.27");
+    expect(spoken).not.toContain("27 alpine");
+  });
+
   it("keeps a normal reply to two complete sentences", async () => {
     const transcripts: string[] = [];
     const sent: unknown[] = [];
@@ -644,7 +711,7 @@ describe("ConversationRelay protocol", () => {
       readonly provider = "demo" as const;
       async *stream(request: LlmStreamRequest): AsyncIterable<LlmStreamEvent> {
         seen.push(request.messages.map((message) => `${message.role}:${message.content}`).join("|"));
-        yield { type: "token", token: "Looking at the logs now. The new pod is missing checkout DB DSN." };
+        yield { type: "token", token: "The error logs are ready. The new pod is missing checkout DB DSN." };
         yield { type: "done" };
       }
     }
@@ -677,13 +744,13 @@ describe("ConversationRelay protocol", () => {
       durationUntilInterruptMs: 12000,
     });
     expect(transcripts.at(-1)).toMatchObject({
-      text: "Looking at the logs now. The new pod is missing checkout DB DSN.",
+      text: "The error logs are ready. The new pod is missing checkout DB DSN.",
       interrupted: true,
       replaceLast: true,
     });
     await restored.handle({ type: "prompt", voicePrompt: "What should we do?", last: true });
     expect(seen.at(-1)).toMatch(/user:Can you check the logs/);
-    expect(seen.at(-1)).toMatch(/assistant:Looking at the logs now/);
+    expect(seen.at(-1)).toMatch(/assistant:The error logs are ready/);
   });
 
   it("lets a new prompt replace an in-flight turn", async () => {
@@ -793,7 +860,7 @@ describe("ConversationRelay protocol", () => {
     const sent: unknown[] = [];
     const session = new ConversationSession(
       new ScriptedSpeechClient([
-        "Looking at the logs now. The recorded change cause is v2.0.0-rc1.",
+        "The deploy record is ready. The recorded change cause is v2.0.0-rc1.",
       ]),
       {
         ...hooks(sent),
@@ -811,7 +878,7 @@ describe("ConversationRelay protocol", () => {
       durationUntilInterruptMs: 800,
     });
     expect(transcripts.at(-1)).toMatchObject({
-      text: "Looking at the logs now. The recorded change cause is v2.0.0-rc1.",
+      text: "The deploy record is ready. The recorded change cause is v2.0.0-rc1.",
       interrupted: true,
     });
   });

@@ -34,6 +34,9 @@ describe("speech sanitizer and postmortem prompt", () => {
 
   it("does not insert spaces inside version numbers or decimals", () => {
     expect(joinSpeech("v2.", "0.0-rc1")).toBe("v2.0.0-rc1");
+    expect(joinSpeech("open the database connection pool.", "27 alpine image.")).toBe(
+      "open the database connection pool. 27 alpine image.",
+    );
     expect(joinSpeech("revision 3.", "14 is ready.")).toBe("revision 3.14 is ready.");
     expect(restoreSentenceSpacing("fault injection for checkout-api v2.0.0-rc1")).toBe(
       "fault injection for checkout-api v2.0.0-rc1",

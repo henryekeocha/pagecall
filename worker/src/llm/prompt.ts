@@ -134,7 +134,9 @@ export function callerAskedForDetail(text: string | null | undefined): boolean {
 
 export function isHoldingOpener(text: string | null | undefined): boolean {
   if (!text) return false;
-  return /^(give me a (?:second|moment)|i(?:'|’)m checking|i(?:'|’)m pulling)\b/i.test(text.trim());
+  return /^(?:give me a (?:second|moment)|one moment|i(?:'|’)m (?:checking|pulling|looking)|i(?:'|’)ll (?:check|pull|look)|let me\b|looking at)\b/i.test(
+    text.trim(),
+  );
 }
 
 export function limitVoiceReply(text: string, detail: boolean): string {
@@ -201,7 +203,7 @@ export function joinSpeech(previous: string, delta: string): string {
   if (!delta) return previous;
   if (!previous) return delta;
   if (/\s$/.test(previous) || /^\s/.test(delta)) return previous + delta;
-  if (/[.!?]$/.test(previous) && /^[A-Za-z]/.test(delta)) {
+  if (/[A-Za-z][.!?]$/.test(previous) && /^[A-Za-z0-9]/.test(delta)) {
     return `${previous} ${delta}`;
   }
   return previous + delta;

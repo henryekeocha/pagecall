@@ -91,6 +91,10 @@ export class ConversationSession {
   private allowDetail = false;
   private holdingPrefix = "";
   private answerSpoken = "";
+  private generation = 0;
+  private activeGeneration = 0;
+  private heldOpener = "";
+  private capReached = false;
 
   constructor(
     private readonly llm: LlmClient,
@@ -114,11 +118,19 @@ export class ConversationSession {
   }
 
   abortInFlight(reason = "interrupt"): void {
+    this.generation += 1;
     if (this.abort) {
       this.abort.abort(reason);
       this.abort = null;
     }
     this.turnActive = false;
+    this.clearSpeechBuffer();
+  }
+
+  private clearSpeechBuffer(): void {
+    this.speechHold = "";
+    this.pendingSentence = "";
+    this.pinSentence = "";
   }
 
   clearSpoken(): void {
@@ -333,19 +345,34 @@ export class ConversationSession {
     });
   }
 
-  private emitSpeech(delta: string): void {
-    if (!delta) return;
+  private emitSpeech(delta: string, allowHolding = false): void {
+    if (!delta || this.activeGeneration !== this.generation) return;
     const sentence = delta.trim();
-    if (isHoldingOpener(sentence)) return;
+    if (!allowHolding && !this.answerSpoken && isHoldingOpener(sentence)) {
+      this.heldOpener = sentence;
+      return;
+    }
+    if (this.heldOpener && !this.answerSpoken) this.heldOpener = "";
     const nextAnswer = joinSpeech(this.answerSpoken, delta).trim();
     const allowed = limitVoiceReply(nextAnswer, this.allowDetail);
-    if (allowed !== nextAnswer) return;
+    if (allowed !== nextAnswer) {
+      this.capReached = true;
+      this.abort?.abort("cap");
+      return;
+    }
     this.answerSpoken = nextAnswer;
     const joined = joinSpeech(this.spoken, delta);
     const outbound = joined.slice(this.spoken.length);
     this.spoken = joined;
     if (outbound) this.hooks.sendRelay(textToken(outbound, false));
     if (isPinRequest(this.spoken)) this.notePinRequested();
+  }
+
+  private releaseHeldOpenerIfAlone(): void {
+    if (!this.heldOpener || this.answerSpoken) return;
+    const opener = this.heldOpener;
+    this.heldOpener = "";
+    this.emitSpeech(opener.endsWith(" ") ? opener : `${opener} `, true);
   }
 
   private flushPinBuffer(force: boolean): void {
@@ -366,6 +393,7 @@ export class ConversationSession {
   }
 
   private speakDelta(delta: string, flush = false): void {
+    if (this.activeGeneration !== this.generation) return;
     this.speechHold += delta;
     const { speak, hold } = splitSpeakableSpeech(this.speechHold, flush);
     this.speechHold = hold;
@@ -395,7 +423,10 @@ export class ConversationSession {
   private async runTurn(): Promise<void> {
     this.abort = new AbortController();
     const signal = this.abort.signal;
+    this.activeGeneration = this.generation;
     this.turnActive = true;
+    this.heldOpener = "";
+    this.capReached = false;
     this.spoken = "";
     this.pinSentence = "";
     this.speechHold = "";
@@ -433,7 +464,8 @@ export class ConversationSession {
         this.boundHistory();
 
         for await (const event of this.llm.stream({ messages: this.messages, signal })) {
-          if (signal.aborted) return;
+          if (signal.aborted && !this.capReached) return;
+          if (this.capReached) break;
           if (event.type === "token") {
             assistantText = joinSpeech(assistantText, event.token);
             this.speakDelta(event.token);
@@ -448,9 +480,9 @@ export class ConversationSession {
           }
         }
 
-        if (signal.aborted) return;
+        if (signal.aborted && !this.capReached) return;
 
-        if (pendingTools.length > 0) {
+        if (pendingTools.length > 0 && !this.capReached) {
           this.messages.push({
             role: "assistant",
             content: assistantText,
@@ -487,15 +519,18 @@ export class ConversationSession {
           continue;
         }
 
-        this.speakDelta("", true);
-        this.flushPinBuffer(!this.truncatedReply);
-        if (this.truncatedReply) {
+        if (!this.capReached) {
+          this.speakDelta("", true);
+          this.flushPinBuffer(!this.truncatedReply);
+        }
+        if (this.truncatedReply || this.capReached) {
           this.pendingSentence = "";
           this.pinSentence = "";
         } else if (this.pendingSentence.trim()) {
           this.emitSpeech(this.pendingSentence);
           this.pendingSentence = "";
         }
+        this.releaseHeldOpenerIfAlone();
         let spokenBody = sanitizeForSpeech(this.spoken);
         if (!spokenBody && !this.stripPinThisTurn) {
           const fallbackAnswer = limitVoiceReply(
@@ -505,7 +540,7 @@ export class ConversationSession {
           if (fallbackAnswer) this.emitSpeech(fallbackAnswer);
           spokenBody = sanitizeForSpeech(this.spoken);
         }
-        if (this.truncatedReply) {
+        if (this.truncatedReply && !this.capReached) {
           const complete = trimToCompleteSentences(this.answerSpoken);
           if (complete && complete !== this.answerSpoken) {
             this.answerSpoken = complete;
