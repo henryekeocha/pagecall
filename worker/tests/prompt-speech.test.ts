@@ -103,6 +103,14 @@ describe("speech sanitizer and postmortem prompt", () => {
         false,
       ),
     ).toBe("Revision 37 is failing. The new pod is missing checkout DB DSN.");
+    expect(
+      limitVoiceReply(
+        "The logs show the new pod exits at startup because checkout DB DSN is missing and the process panics before it can serve traffic. Revision 55 is also running busybox instead of the nginx image from the previous healthy revision.",
+        false,
+      ),
+    ).toBe(
+      "The logs show the new pod exits at startup because checkout DB DSN is missing and the process panics before it can serve traffic.",
+    );
   });
 
   it("asks the commander to diagnose misheard crash-loop and error-log requests", () => {

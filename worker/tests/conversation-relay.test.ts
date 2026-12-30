@@ -504,6 +504,56 @@ describe("ConversationRelay protocol", () => {
     expect(spokenRelayText(sent)).not.toMatch(/PIN/);
   });
 
+  it("stores exactly what was spoken and does not let a holding line drop the cause", async () => {
+    class SlowDiagnosis implements LlmClient {
+      readonly provider = "anthropic" as const;
+      async *stream(_request: LlmStreamRequest): AsyncIterable<LlmStreamEvent> {
+        await new Promise((resolve) => setTimeout(resolve, 1900));
+        yield {
+          type: "token",
+          token:
+            "Give me a second. Revision 55 is the bad rollout. It's missing the checkout DB DSN variable.",
+        };
+        yield { type: "done" };
+      }
+    }
+    const transcripts: string[] = [];
+    const sent: unknown[] = [];
+    const session = new ConversationSession(new SlowDiagnosis(), {
+      ...hooks(sent),
+      onTranscript: (role, text, extra) => {
+        if (role === "agent" && text && !extra?.partial) transcripts.push(text);
+      },
+    });
+    await session.handle({ type: "prompt", voicePrompt: "What is going on?", last: true });
+    const spoken = spokenRelayText(sent).replace(/\s+/g, " ").trim();
+    expect(transcripts.at(-1)).toBe(spoken);
+    expect(spoken).toContain("checkout DB DSN");
+    expect(spoken.startsWith("Give me a second.")).toBe(true);
+    expect(spoken.match(/Give me a second/g)?.length).toBe(1);
+  });
+
+  it("starts a fast reply with the answer and keeps spoken and stored text identical", async () => {
+    const transcripts: string[] = [];
+    const sent: unknown[] = [];
+    const session = new ConversationSession(
+      new ScriptedSpeechClient([
+        "Give me a second. Revision 55 is the bad rollout. It's missing the checkout DB DSN variable and is running busybox instead of nginx.",
+      ]),
+      {
+        ...hooks(sent),
+        onTranscript: (role, text, extra) => {
+          if (role === "agent" && text && !extra?.partial) transcripts.push(text);
+        },
+      },
+    );
+    await session.handle({ type: "prompt", voicePrompt: "What is going on?", last: true });
+    const spoken = spokenRelayText(sent).replace(/\s+/g, " ").trim();
+    expect(spoken.startsWith("Revision 55 is the bad rollout.")).toBe(true);
+    expect(spoken).not.toMatch(/Give me a second/);
+    expect(transcripts.at(-1)).toBe(spoken);
+  });
+
   it("keeps a normal reply to two complete sentences", async () => {
     const transcripts: string[] = [];
     const sent: unknown[] = [];

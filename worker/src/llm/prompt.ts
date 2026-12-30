@@ -5,8 +5,8 @@ Speaking rules:
 - Everything you write is spoken to the caller. Never refer to the caller in the third person, and never narrate your instructions or planning.
 - Keep each normal reply to about two short sentences and roughly 35 words or less. Give longer detail only when the caller asks for it.
 - Vary your wording. Do not reuse the same canned sentence across turns.
-- Answer directly. Do not open with filler such as "On it", "Right", "Okay, I'll check that now", "Let me pull", "Let me put that plainly", or "The short answer is coming now".
-- Use at most one short opener, and only when a lookup will take a moment. If the answer is ready, start with the answer.
+- Answer directly. Do not open with filler or holding lines such as "Give me a second", "I'm checking the error logs", "On it", "Right", "Okay, I'll check that now", "Let me pull", "Let me put that plainly", or "The short answer is coming now".
+- If the answer is ready, start with the answer. Do not repeat a holding line.
 - Finish every reply on a complete sentence. Do not stop mid-word or mid-sentence.
 - If the caller asks what is crash looping, which pod is failing, or uses a mishearing such as CrashLoopBing, lead with the diagnosis: which revision, which pod, and why it is failing. Do not define crash looping, CrashLoopBackOff, or other Kubernetes terms unless the caller asks what the term means.
 - If speech recognition writes air logs, treat that as a request to check the error logs.
@@ -132,16 +132,29 @@ export function callerAskedForDetail(text: string | null | undefined): boolean {
   return /\b(everything|in detail|full picture|tell me more|what do you know|walk me through)\b/i.test(text);
 }
 
+export function isHoldingOpener(text: string | null | undefined): boolean {
+  if (!text) return false;
+  return /^(give me a (?:second|moment)|i(?:'|’)m checking|i(?:'|’)m pulling)\b/i.test(text.trim());
+}
+
 export function limitVoiceReply(text: string, detail: boolean): string {
   const trimmed = text.replace(/\s+/g, " ").trim();
   if (!trimmed) return "";
-  const sentences = trimmed.match(/[^.!?]+[.!?]+|[^.!?]+$/g) ?? [trimmed];
-  const limit = detail ? 4 : 2;
-  return sentences
-    .slice(0, limit)
-    .map((sentence) => sentence.trim())
-    .filter(Boolean)
-    .join(" ");
+  const sentences = trimmed.split(/(?<=[.!?])\s+(?=[A-Z])/);
+  const maxSentences = detail ? 4 : 2;
+  const maxWords = detail ? 80 : 35;
+  const kept: string[] = [];
+  let words = 0;
+  for (const sentence of sentences) {
+    const piece = sentence.trim();
+    if (!piece) continue;
+    if (kept.length >= maxSentences) break;
+    const nextWords = words + piece.split(/\s+/).filter(Boolean).length;
+    if (kept.length > 0 && nextWords > maxWords) break;
+    kept.push(piece);
+    words = nextWords;
+  }
+  return kept.join(" ");
 }
 
 export function trimToCompleteSentences(text: string): string {

@@ -1,6 +1,7 @@
 import type { LlmClient } from "../llm/types";
 import {
   callerAskedForDetail,
+  isHoldingOpener,
   joinSpeech,
   limitVoiceReply,
   normalizeCallerSpeech,
@@ -87,8 +88,9 @@ export class ConversationSession {
   private truncatedReply = false;
   private dropPinFollowOn = false;
   private lastRelayAt: number | null = null;
-  private spokenSentences = 0;
   private allowDetail = false;
+  private holdingPrefix = "";
+  private answerSpoken = "";
 
   constructor(
     private readonly llm: LlmClient,
@@ -333,12 +335,15 @@ export class ConversationSession {
 
   private emitSpeech(delta: string): void {
     if (!delta) return;
-    const limit = this.allowDetail ? 4 : 2;
-    if (this.spokenSentences >= limit) return;
+    const sentence = delta.trim();
+    if (isHoldingOpener(sentence)) return;
+    const nextAnswer = joinSpeech(this.answerSpoken, delta).trim();
+    const allowed = limitVoiceReply(nextAnswer, this.allowDetail);
+    if (allowed !== nextAnswer) return;
+    this.answerSpoken = nextAnswer;
     const joined = joinSpeech(this.spoken, delta);
     const outbound = joined.slice(this.spoken.length);
     this.spoken = joined;
-    if (/[.!?](?:\s|$)/.test(delta)) this.spokenSentences += 1;
     if (outbound) this.hooks.sendRelay(textToken(outbound, false));
     if (isPinRequest(this.spoken)) this.notePinRequested();
   }
@@ -380,6 +385,7 @@ export class ConversationSession {
   private async speakAck(text: string): Promise<void> {
     if (!text || text === this.lastAck) return;
     this.lastAck = text;
+    this.holdingPrefix = text;
     const token = this.spoken ? ` ${text} ` : `${text} `;
     this.spoken = joinSpeech(this.spoken, token);
     this.hooks.sendRelay(textToken(token, false));
@@ -398,7 +404,8 @@ export class ConversationSession {
     this.dropPinFollowOn = false;
     this.interruptedHeard = "";
     this.stripPinThisTurn = this.shouldStripPinRequests();
-    this.spokenSentences = 0;
+    this.holdingPrefix = "";
+    this.answerSpoken = "";
     this.allowDetail = callerAskedForDetail(this.lastCallerText);
     this.lastAck = "";
     let assistantText = "";
@@ -491,23 +498,38 @@ export class ConversationSession {
         }
         let spokenBody = sanitizeForSpeech(this.spoken);
         if (!spokenBody && !this.stripPinThisTurn) {
-          spokenBody = sanitizeForSpeech(assistantText) || assistantText;
+          const fallbackAnswer = limitVoiceReply(
+            sanitizeForSpeech(assistantText) || assistantText,
+            this.allowDetail,
+          );
+          if (fallbackAnswer) this.emitSpeech(fallbackAnswer);
+          spokenBody = sanitizeForSpeech(this.spoken);
         }
         if (this.truncatedReply) {
-          spokenBody = trimToCompleteSentences(spokenBody);
+          const complete = trimToCompleteSentences(this.answerSpoken);
+          if (complete && complete !== this.answerSpoken) {
+            this.answerSpoken = complete;
+            this.spoken = joinSpeech(this.holdingPrefix, complete);
+          }
+          spokenBody = sanitizeForSpeech(this.spoken);
         } else if (spokenBody && !/[.!?]$/.test(spokenBody.trim())) {
-          spokenBody = `${spokenBody.trim()}.`;
           this.emitSpeech(".");
+          spokenBody = sanitizeForSpeech(this.spoken);
         }
-        spokenBody = limitVoiceReply(spokenBody, this.allowDetail);
         if (!spokenBody) {
           spokenBody = this.stripPinThisTurn
             ? "The new revision is still the problem. Tell me what you want to check next."
             : "I am still here.";
           this.emitSpeech(spokenBody);
+          spokenBody = sanitizeForSpeech(this.spoken) || spokenBody;
         }
         if (this.stripPinThisTurn) {
-          spokenBody = stripPinRequests(spokenBody) || spokenBody;
+          const stripped = stripPinRequests(this.answerSpoken);
+          if (stripped && stripped !== this.answerSpoken) {
+            this.answerSpoken = stripped;
+            this.spoken = this.holdingPrefix ? joinSpeech(this.holdingPrefix, stripped) : stripped;
+          }
+          spokenBody = sanitizeForSpeech(this.spoken) || spokenBody;
         }
         if (isPinRequest(spokenBody)) this.notePinRequested();
         this.hooks.sendRelay(textToken("", true));
