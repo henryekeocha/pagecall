@@ -106,6 +106,8 @@ describe("speech sanitizer and postmortem prompt", () => {
     expect(prompt).toMatch(/CrashLoopBing/);
     expect(prompt).toMatch(/air logs/);
     expect(prompt).toMatch(/lead with the diagnosis/);
+    expect(prompt).toMatch(/Everything you write is spoken to the caller/);
+    expect(prompt).toMatch(/no way to contact a person from that page/);
     expect(prompt).toMatch(/Do not define crash looping/);
     expect(prompt).toMatch(/Let me put that plainly/);
   });

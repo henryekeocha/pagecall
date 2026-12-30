@@ -710,16 +710,72 @@ describe("ConversationRelay protocol", () => {
       ...session.snapshot(),
       messages: [
         { role: "system", content: "You are an SRE." },
-        ...Array.from({ length: 40 }, (_, index) => ({
+        ...Array.from({ length: 100 }, (_, index) => ({
           role: index % 2 === 0 ? ("user" as const) : ("assistant" as const),
           content: `turn ${index} ${"detail ".repeat(300)}`,
         })),
       ],
     });
     const saved = session.snapshot();
-    expect(saved.messages.length).toBeLessThanOrEqual(25);
+    expect(saved.messages.length).toBeLessThanOrEqual(81);
     expect(saved.messages[0]?.role).toBe("system");
+    expect(saved.messages[1]?.role).toBe("user");
     expect(saved.messages.every((message) => message.content.length <= 1201)).toBe(true);
+  });
+
+  it("does not trim call history onto an orphaned tool result", async () => {
+    const sent: unknown[] = [];
+    const session = new ConversationSession(new ScriptedSpeechClient(["Checkout API is healthy."]), hooks(sent));
+    await session.handle({ type: "setup", callSid: "SIM", from: "+15555550100" });
+    const filler = Array.from({ length: 78 }, (_, index) => ({
+      role: index % 2 === 0 ? ("user" as const) : ("assistant" as const),
+      content: `later ${index}`,
+    }));
+    session.restore({
+      ...session.snapshot(),
+      messages: [
+        { role: "system", content: "You are an SRE." },
+        { role: "user", content: "What is going on?" },
+        { role: "assistant", content: "Revision 37 is failing." },
+        { role: "user", content: "Roll it back." },
+        {
+          role: "assistant",
+          content: "",
+          toolCalls: [{ id: "tool-1", name: "rollback_deployment", arguments: { pin: "4821" } }],
+        },
+        { role: "tool", name: "rollback_deployment", toolCallId: "tool-1", content: "Rollback succeeded." },
+        { role: "assistant", content: "The rollback is done." },
+        ...filler,
+      ],
+    });
+    const saved = session.snapshot().messages;
+    expect(saved[1]?.role).toBe("user");
+    const toolIndex = saved.findIndex((message) => message.role === "tool");
+    expect(toolIndex).toBeGreaterThan(1);
+    expect(saved[toolIndex - 1]?.role).toBe("assistant");
+    expect(saved[toolIndex - 1]?.toolCalls?.[0]?.id).toBe("tool-1");
+  });
+
+  it("stores spoken text and hides raw API errors when a turn fails", async () => {
+    class FailingClient implements LlmClient {
+      readonly provider = "anthropic" as const;
+      async *stream(_request: LlmStreamRequest): AsyncIterable<LlmStreamEvent> {
+        yield { type: "token", token: "The rollback is done. " };
+        throw new Error('Anthropic request failed (400): {"type":"error","error":{"message":"unexpected tool_result"}}');
+      }
+    }
+    const transcripts: Array<{ role: string; text: string }> = [];
+    const sent: unknown[] = [];
+    const session = new ConversationSession(new FailingClient(), {
+      ...hooks(sent),
+      onTranscript: (role, text) => {
+        if (text) transcripts.push({ role, text });
+      },
+    });
+    await session.handle({ type: "prompt", voicePrompt: "The confirmation PIN is 4821.", last: true });
+    expect(transcripts.some((turn) => turn.role === "agent" && turn.text.includes("The rollback is done."))).toBe(true);
+    expect(transcripts.some((turn) => /Anthropic request failed|tool_result|400/.test(turn.text))).toBe(false);
+    expect(transcripts.some((turn) => turn.text === "The commander hit a temporary fault.")).toBe(true);
   });
 
   it("keeps interrupted agent text in the transcript", async () => {

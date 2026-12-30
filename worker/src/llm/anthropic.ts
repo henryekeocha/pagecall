@@ -36,8 +36,7 @@ export class AnthropicClient implements LlmClient {
       },
       body: JSON.stringify({
         model: this.model || DEFAULT_ANTHROPIC_MODEL,
-        max_tokens: 1200,
-        thinking: { type: "disabled" },
+        max_tokens: 3000,
         stream: true,
         system,
         tools: anthropicTools({ postmortemSmsEnabled: this.postmortemSmsEnabled }),

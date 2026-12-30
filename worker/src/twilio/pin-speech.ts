@@ -46,10 +46,25 @@ export function splitSpokenSentences(text: string): { complete: string[]; rest: 
   return { complete, rest };
 }
 
+export function isPinFollowOn(text: string | null | undefined): boolean {
+  if (!text) return false;
+  return /\b(read that back|read it back|say that again|those (?:four )?digits|that pin)\b/i.test(text);
+}
+
 export function stripPinRequests(text: string): string {
   const { complete, rest } = splitSpokenSentences(text);
-  const kept = complete.filter((sentence) => !isPinRequest(sentence));
-  if (rest && !isPinRequest(rest)) kept.push(rest);
+  const kept: string[] = [];
+  let dropFollowOn = false;
+  for (const sentence of complete) {
+    if (isPinRequest(sentence) || looksLikePinAskFragment(sentence)) {
+      dropFollowOn = true;
+      continue;
+    }
+    if (dropFollowOn && isPinFollowOn(sentence)) continue;
+    dropFollowOn = false;
+    kept.push(sentence);
+  }
+  if (rest && !isPinRequest(rest) && !(dropFollowOn && isPinFollowOn(rest))) kept.push(rest);
   return kept.join("").replace(/\s+/g, " ").trim();
 }
 

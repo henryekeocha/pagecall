@@ -16,6 +16,7 @@ import { acknowledgementFor, holdingLine } from "./ack";
 import { extractPin, verifyPin } from "../tools/pin";
 import { isMutatingTool } from "../tools/definitions";
 import {
+  isPinFollowOn,
   isPinRequest,
   looksLikePinAskFragment,
   pinRepeatAllowed,
@@ -23,7 +24,7 @@ import {
   stripPinRequests,
 } from "./pin-speech";
 
-const MAX_CALL_MESSAGES = 24;
+const MAX_CALL_MESSAGES = 80;
 const MAX_MESSAGE_CHARS = 1200;
 import { parseRelayMessage, textToken, type RelayInbound } from "./protocol";
 
@@ -83,6 +84,7 @@ export class ConversationSession {
   private speechHold = "";
   private pendingSentence = "";
   private truncatedReply = false;
+  private dropPinFollowOn = false;
 
   constructor(
     private readonly llm: LlmClient,
@@ -157,7 +159,15 @@ export class ConversationSession {
           ? `${message.content.slice(0, MAX_MESSAGE_CHARS).trim()}…`
           : message.content,
     }));
-    this.messages = [...system, ...rest.slice(-MAX_CALL_MESSAGES)];
+    let kept = rest;
+    if (kept.length > MAX_CALL_MESSAGES) {
+      let start = kept.length - MAX_CALL_MESSAGES;
+      while (start > 0 && kept[start]?.role !== "user") start -= 1;
+      if (kept[start]?.role !== "user") start = 0;
+      kept = kept.slice(start);
+    }
+    while (kept.length > 0 && kept[0]?.role !== "user") kept = kept.slice(1);
+    this.messages = [...system, ...kept];
   }
 
   async handleRaw(raw: string): Promise<void> {
@@ -333,7 +343,12 @@ export class ConversationSession {
     this.pinSentence = force ? "" : rest;
     for (const sentence of pending) {
       if (!sentence) continue;
-      if (this.stripPinThisTurn && (isPinRequest(sentence) || looksLikePinAskFragment(sentence))) continue;
+      if (this.stripPinThisTurn && (isPinRequest(sentence) || looksLikePinAskFragment(sentence))) {
+        this.dropPinFollowOn = true;
+        continue;
+      }
+      if (this.stripPinThisTurn && this.dropPinFollowOn && isPinFollowOn(sentence)) continue;
+      this.dropPinFollowOn = false;
       this.emitSpeech(sentence);
     }
   }
@@ -373,6 +388,7 @@ export class ConversationSession {
     this.speechHold = "";
     this.pendingSentence = "";
     this.truncatedReply = false;
+    this.dropPinFollowOn = false;
     this.interruptedHeard = "";
     this.stripPinThisTurn = this.shouldStripPinRequests();
     this.lastAck = "";
@@ -512,11 +528,18 @@ export class ConversationSession {
       this.committedSpeech = fallback;
       await this.hooks.onTranscript("agent", fallback);
       settled = true;
-    } catch (error) {
+    } catch {
       if (signal.aborted) return;
-      const message = error instanceof Error ? error.message : "The commander hit an internal error.";
+      this.speakDelta("", true);
+      this.flushPinBuffer(true);
+      if (!this.truncatedReply && this.pendingSentence.trim()) {
+        this.emitSpeech(this.pendingSentence);
+        this.pendingSentence = "";
+      }
+      const spokenBody = sanitizeForSpeech(this.spoken);
       this.hooks.sendRelay(textToken("I hit a temporary fault. Please repeat that.", true));
-      await this.hooks.onTranscript("system", message);
+      if (spokenBody) await this.hooks.onTranscript("agent", spokenBody);
+      await this.hooks.onTranscript("system", "The commander hit a temporary fault.");
       settled = true;
     } finally {
       clearTimeout(holdTimer);

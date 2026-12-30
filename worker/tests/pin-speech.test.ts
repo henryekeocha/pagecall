@@ -35,6 +35,14 @@ describe("PIN speech guard", () => {
     ).toBe("Checkout API is healthy. I can write the postmortem next.");
   });
 
+  it("drops the follow-on sentence after a stripped PIN request", () => {
+    expect(
+      stripPinRequests(
+        "Yes, the missing checkout DB DSN setting is why that pod keeps dying on startup. Please read back the 4-digit confirmation PIN. Can you read that back to me?",
+      ),
+    ).toBe("Yes, the missing checkout DB DSN setting is why that pod keeps dying on startup.");
+  });
+
   it("keeps unrelated confirmation sentences", () => {
     expect(stripPinRequests("The rollback confirmation is logged. Checkout API is healthy.")).toBe(
       "The rollback confirmation is logged. Checkout API is healthy.",

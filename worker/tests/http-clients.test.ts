@@ -104,8 +104,8 @@ describe("HTTP clients on Cloudflare Workers", () => {
     expect(payload.model).toBe(DEFAULT_ANTHROPIC_MODEL);
     expect(payload.model).toBe("claude-haiku-5-5");
     expect(payload).not.toHaveProperty("temperature");
-    expect(payload.thinking).toEqual({ type: "disabled" });
-    expect(payload.max_tokens).toBe(1200);
+    expect(payload).not.toHaveProperty("thinking");
+    expect(payload.max_tokens).toBe(3000);
   });
 
   it("reports an Anthropic max_tokens stop reason", async () => {
