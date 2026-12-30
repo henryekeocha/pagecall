@@ -134,7 +134,9 @@ describe("speech sanitizer and postmortem prompt", () => {
     expect(prompt).toMatch(/roughly 35 words/);
     expect(prompt).toMatch(/plain on-call phrasing/);
     expect(prompt).toMatch(/separate short sentences/);
-    expect(prompt).toMatch(/already saved/);
+    expect(prompt).toMatch(/already saved in the War Room, along with the rollback details/);
+    expect(prompt).toMatch(/busybox image instead of the app image/);
+    expect(prompt).toMatch(/rolled back to the last good version/);
     expect(prompt).toMatch(/Do not define crash looping/);
     expect(prompt).toMatch(/Let me put that plainly/);
   });

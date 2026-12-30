@@ -167,8 +167,9 @@ describe("Kubernetes API client", () => {
     });
     const result = await client.rollback("checkout-api");
     expect(result.revision).toBe("3");
-    expect(result.summary).toMatch(/Kubernetes assigned new revision 3/);
-    expect(result.summary).toMatch(/revision 1 template/);
+    expect(result.summary).toMatch(/last good version/);
+    expect(result.summary).toMatch(/revision 3/);
+    expect(result.summary).not.toMatch(/Kubernetes/);
     const patchCall = fetchImpl.mock.calls.find((call) => (call[1] as RequestInit | undefined)?.method === "PATCH");
     expect(patchCall).toBeTruthy();
     expect((patchCall?.[1] as RequestInit).headers).toBeTruthy();
@@ -214,7 +215,8 @@ describe("Kubernetes API client", () => {
     });
     const result = await client.rollback("checkout-api");
     expect(result.revision).toBe("3");
-    expect(result.summary).toMatch(/Kubernetes assigned new revision 3/);
+    expect(result.summary).toMatch(/last good version/);
+    expect(result.summary).toMatch(/revision 3/);
     expect(result.summary).not.toMatch(/new revision 2/);
   });
 
@@ -243,8 +245,8 @@ describe("Kubernetes API client", () => {
     const result = await client.rollback("checkout-api");
     expect(patched).toBe(true);
     expect(result.revision).toBe("");
-    expect(result.summary).toMatch(/assigning a new revision/);
-    expect(result.summary).not.toMatch(/new revision 2/);
+    expect(result.summary).toMatch(/last good version/);
+    expect(result.summary).not.toMatch(/revision 2/);
   });
 
   it("scales through the deployments/scale subresource", async () => {

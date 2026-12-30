@@ -111,7 +111,7 @@ export class DemoSreClient implements LlmClient {
 
     if (/sms|postmortem|text me/.test(user)) {
       if (postmortemDone) {
-        yield* emit("The postmortem is already saved in the War Room.", request.signal);
+        yield* emit("It's already saved in the War Room, along with the rollback details.", request.signal);
         return;
       }
       yield {

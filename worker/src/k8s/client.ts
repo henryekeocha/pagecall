@@ -323,13 +323,12 @@ export class K8sClient implements ClusterClient {
         body: JSON.stringify(operations),
       },
     );
-    const restored = replicaRevision(previous.metadata);
     const assigned = await this.readAssignedRevision(name, fromRevision);
     return {
       revision: assigned ?? "",
       summary: assigned
-        ? `Restored the revision ${restored} template. Kubernetes assigned new revision ${assigned} for that rollback. Watch ready replicas climb as pods restart.`
-        : `Restored the revision ${restored} template. Kubernetes is assigning a new revision for that rollback. Watch ready replicas climb as pods restart.`,
+        ? `Rolled back to the last good version. The service is coming back on revision ${assigned}.`
+        : "Rolled back to the last good version. The service is coming back.",
     };
   }
 

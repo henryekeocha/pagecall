@@ -97,6 +97,8 @@ export class ConversationSession {
   private activeGeneration = 0;
   private heldOpener = "";
   private capReached = false;
+  private rollbackSucceeded = false;
+  private postmortemSaved = false;
 
   constructor(
     private readonly llm: LlmClient,
@@ -361,7 +363,13 @@ export class ConversationSession {
       ? this.holdingPrefix.trim().split(/\s+/).filter(Boolean).length
       : 0;
     const answerBudget = this.allowDetail ? 80 : Math.min(35, Math.max(8, 40 - holdingWords));
+    const recoveryBudget = this.rollbackSucceeded && this.postmortemSaved && !allowHolding;
     const allowed = limitVoiceReply(nextAnswer, this.allowDetail, answerBudget);
+    if (recoveryBudget && this.answerSpoken && allowed === nextAnswer) {
+      this.capReached = true;
+      this.abort?.abort("cap");
+      return;
+    }
     if (allowed !== nextAnswer) {
       this.capReached = true;
       this.abort?.abort("cap");
@@ -434,6 +442,10 @@ export class ConversationSession {
     this.turnActive = true;
     this.heldOpener = "";
     this.capReached = false;
+    this.rollbackSucceeded = false;
+    this.postmortemSaved = this.messages.some((message) =>
+      /postmortem summary logged|postmortem summary saved|saved in the War Room/i.test(message.content),
+    );
     this.spoken = "";
     this.pinSentence = "";
     this.speechHold = "";
@@ -522,6 +534,10 @@ export class ConversationSession {
               },
             );
             const summary = redactInternalConfig(result.summary);
+            if (call.name === "rollback_deployment" && result.ok) this.rollbackSucceeded = true;
+            if ((call.name === "log_postmortem" || call.name === "send_postmortem_sms") && result.ok) {
+              this.postmortemSaved = true;
+            }
             await this.hooks.onTool({
               name: call.name,
               args: auditArgs(call.arguments ?? {}),
@@ -551,6 +567,13 @@ export class ConversationSession {
           this.pendingSentence = "";
         }
         this.releaseHeldOpenerIfAlone();
+        if (
+          this.rollbackSucceeded &&
+          this.postmortemSaved &&
+          !/postmortem/i.test(this.answerSpoken)
+        ) {
+          this.emitSpeech("I've saved the postmortem in the War Room.", true);
+        }
         let spokenBody = sanitizeForSpeech(this.spoken);
         if (!spokenBody && !this.stripPinThisTurn) {
           const fallbackAnswer = limitVoiceReply(

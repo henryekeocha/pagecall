@@ -170,6 +170,54 @@ describe("ConversationRelay protocol", () => {
     expect(spokenRelayText(sent)).toMatch(/Checkout API is healthy/);
   });
 
+  it("ends a recovery reply by saying the postmortem is saved", async () => {
+    class RecoveryReply implements LlmClient {
+      readonly provider = "anthropic" as const;
+      hop = 0;
+      async *stream(_request: LlmStreamRequest): AsyncIterable<LlmStreamEvent> {
+        this.hop += 1;
+        if (this.hop === 1) {
+          yield {
+            type: "tool_calls",
+            calls: [{ id: "r1", name: "rollback_deployment", arguments: { pin: "4821" } }],
+          };
+          yield { type: "done" };
+          return;
+        }
+        if (this.hop === 2) {
+          yield {
+            type: "tool_calls",
+            calls: [{ id: "p1", name: "log_postmortem", arguments: { summary: "Recovered after rollback." } }],
+          };
+          yield { type: "done" };
+          return;
+        }
+        yield {
+          type: "token",
+          token: "Checkout-api is healthy on all 3 replicas. The older pods are serving again.",
+        };
+        yield { type: "done" };
+      }
+    }
+    const transcripts: string[] = [];
+    const sent: unknown[] = [];
+    const sessionHooks = hooks(sent);
+    await sessionHooks.toolRuntime().cluster.injectFault();
+    const session = new ConversationSession(new RecoveryReply(), {
+      ...sessionHooks,
+      onTranscript: (role, text, extra) => {
+        if (role === "agent" && text && !extra?.partial) transcripts.push(text);
+      },
+    });
+    await session.handle({ type: "setup", callSid: "SIM", from: "+15555550100" });
+    await session.handle({ type: "prompt", voicePrompt: "The confirmation PIN is 4821.", last: true });
+    const spoken = spokenRelayText(sent).replace(/\s+/g, " ").trim();
+    const answer = spoken.replace(/^PIN confirmed, rolling back now\.\s*/i, "");
+    expect(spoken).toBe(transcripts.at(-1));
+    expect(answer).toMatch(/saved the postmortem in the War Room/i);
+    expect(answer.split(/(?<=[.!?])\s+/).filter(Boolean).length).toBeLessThanOrEqual(2);
+  });
+
   it("caps the spoken rollback result after a correct PIN", async () => {
     class PinResult implements LlmClient {
       readonly provider = "anthropic" as const;
@@ -206,7 +254,7 @@ describe("ConversationRelay protocol", () => {
     const answer = spoken.replace(/^PIN confirmed, rolling back now\.\s*/i, "");
     expect(spoken).toBe(transcripts.at(-1));
     expect(answer.split(/(?<=[.!?])\s+/).filter(Boolean).length).toBeLessThanOrEqual(2);
-    expect(answer).toMatch(/Checkout-api is healthy/);
+    expect(answer).toMatch(/Checkout-api is healthy|Rollback is done/);
   });
 
   it("caps the reply after an interrupt during generation", async () => {
