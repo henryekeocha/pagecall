@@ -8,13 +8,6 @@ const ACTION_TOOLS = new Set([
   "scale_deployment",
 ]);
 
-const ACKS = [
-  "Okay, I'll check that now.",
-  "Got it, looking now.",
-  "On it.",
-  "Alright, give me a second.",
-];
-
 export function isClosingRemark(text: string | null | undefined): boolean {
   if (!text) return false;
   const cleaned = text
@@ -72,19 +65,57 @@ export function shouldAcknowledge(userText: string, tools: LlmToolCall[]): boole
   return tools.some((tool) => ACTION_TOOLS.has(tool.name));
 }
 
+function pickAck(options: string[], turnIndex: number, previous?: string | null): string {
+  const ordered = options.filter((line) => line !== previous);
+  const pool = ordered.length > 0 ? ordered : options;
+  return pool[turnIndex % pool.length] ?? pool[0] ?? "Okay.";
+}
+
+export function holdingLine(userText: string, turnIndex = 0, previous?: string | null): string | null {
+  if (isClosingRemark(userText)) return null;
+  if (/\b(postmortem|escalat|get someone|hand off|handoff)\b/i.test(userText)) return null;
+  if (/\b(roll(?:\s+it|\s+that|\s+this)?\s*back|rollback)\b/i.test(userText)) return null;
+  if (/\b(?:pin|confirmation)\b/i.test(userText) || /\b\d{4}\b/.test(userText)) {
+    return pickAck(["Give me a second.", "I'm checking that PIN."], turnIndex, previous);
+  }
+  if (/\b(cut to the chase|short version|bottom line|what should we do)\b/i.test(userText)) {
+    return null;
+  }
+  if (/\b(error logs?|air logs?|check the logs|look at the logs|logs)\b/i.test(userText) && !/\bpostmortem\b/i.test(userText)) {
+    return pickAck(["Give me a second on the logs.", "I'm checking the error logs."], turnIndex, previous);
+  }
+  if (/\b(deploy|revision|rollout)\b/i.test(userText)) {
+    return pickAck(["Give me a second on the rollout.", "I'm checking the recent deploys."], turnIndex, previous);
+  }
+  if (/\b(everything|what do you know|full picture)\b/i.test(userText)) {
+    return pickAck(["Give me a moment.", "I'm pulling that together."], turnIndex, previous);
+  }
+  if (/\b(health|status|going on|recheck)\b/i.test(userText)) {
+    return pickAck(["Give me a second.", "I'm checking the service."], turnIndex, previous);
+  }
+  return null;
+}
+
 export function acknowledgementFor(
   userText: string,
   tools: LlmToolCall[],
   turnIndex = 0,
+  previous?: string | null,
 ): string | null {
   if (!shouldAcknowledge(userText, tools)) return null;
   const names = new Set(tools.map((tool) => tool.name));
   if (names.has("rollback_deployment")) return "Okay, rolling that back now.";
   if (names.has("scale_deployment")) return "Okay, scaling that now.";
-  if (names.has("read_error_logs")) return turnIndex % 2 === 0 ? "I'll check the logs." : "Looking at the logs now.";
-  if (names.has("inspect_recent_deploys")) return "I'll check the recent deploys.";
-  if (names.has("get_cluster_health")) return ACKS[turnIndex % ACKS.length] ?? ACKS[0];
-  return ACKS[turnIndex % ACKS.length] ?? ACKS[0];
+  if (names.has("read_error_logs") && /\b(logs?|errors?)\b/i.test(userText) && !/\bpostmortem\b/i.test(userText)) {
+    return holdingLine("check the logs", turnIndex, previous);
+  }
+  if (names.has("inspect_recent_deploys") && /\b(deploy|revision|rollout|everything)\b/i.test(userText)) {
+    return holdingLine("recent deploys", turnIndex, previous);
+  }
+  if (names.has("get_cluster_health") && /\b(health|status|going on|recheck|checkout)\b/i.test(userText)) {
+    return holdingLine("check health", turnIndex, previous);
+  }
+  return null;
 }
 
 export const HANDOFF_SPOKEN =

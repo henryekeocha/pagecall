@@ -52,6 +52,28 @@ async function requireTwilioSignature(
 }
 
 const IDLE_CACHE_MS = 8000;
+const CURRENT_LIMIT_PER_MIN = 20;
+const currentHits = new Map<string, number[]>();
+let cachedIncidentId: { id: string | null; ts: number } | null = null;
+
+function allowCurrentPoll(ip: string): boolean {
+  const now = Date.now();
+  const recent = (currentHits.get(ip) ?? []).filter((ts) => now - ts < 60_000);
+  if (recent.length >= CURRENT_LIMIT_PER_MIN) {
+    currentHits.set(ip, recent);
+    return false;
+  }
+  recent.push(now);
+  currentHits.set(ip, recent);
+  return true;
+}
+
+async function currentIncidentId(env: Env): Promise<string | null> {
+  if (cachedIncidentId && Date.now() - cachedIncidentId.ts < 5000) return cachedIncidentId.id;
+  const id = await control(env).getCurrentIncidentId();
+  cachedIncidentId = { id, ts: Date.now() };
+  return id;
+}
 
 async function refreshIdleCluster(env: Env, request: Request): Promise<void> {
   const config = loadConfig(env, request.url);
@@ -144,6 +166,7 @@ async function ensureIncident(
     injectFault: options.injectFault,
   });
   await control(env).setCurrentIncidentId(incidentId);
+  cachedIncidentId = { id: incidentId, ts: Date.now() };
   return snapshot;
 }
 
@@ -177,7 +200,10 @@ export default {
       }
 
       if (url.pathname === "/api/incidents/current" && request.method === "GET") {
-        const current = await control(env).getCurrentIncidentId();
+        if (!allowCurrentPoll(clientIp(request))) {
+          return json({ error: "War Room is unavailable. Retrying with backoff." }, 429);
+        }
+        const current = await currentIncidentId(env);
         if (!current) return json(await idleSnapshot(env, request, ctx));
         return json(await room(env, current).getSnapshot());
       }
@@ -324,8 +350,8 @@ export default {
         const snapshot = (await room(env, incidentId).getSnapshot()) as IncidentSnapshot;
         const greeting =
           snapshot.status === "recovered" || snapshot.status === "escalated" || snapshot.status === "idle"
-            ? "SRE commander on the line. There is no active incident right now. How can I help?"
-            : "SRE incident commander on the line. Checkout API is the active service. Tell me what you are seeing.";
+            ? "SRE commander on the line. How can I help?"
+            : "SRE commander on the line. Tell me what you are seeing.";
         return twimlResponse(
           buildConversationRelayTwiml({
             config: { ...config, publicBaseUrl: config.publicBaseUrl || url.origin },

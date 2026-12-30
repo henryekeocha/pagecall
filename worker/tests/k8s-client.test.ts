@@ -167,11 +167,86 @@ describe("Kubernetes API client", () => {
     });
     const result = await client.rollback("checkout-api");
     expect(result.revision).toBe("3");
-    expect(result.summary).toMatch(/Kubernetes assigned new revision 3/);
-    expect(result.summary).toMatch(/revision 1 template/);
+    expect(result.summary).toMatch(/last good version/);
+    expect(result.summary).toMatch(/revision 3/);
+    expect(result.summary).not.toMatch(/Kubernetes/);
     const patchCall = fetchImpl.mock.calls.find((call) => (call[1] as RequestInit | undefined)?.method === "PATCH");
     expect(patchCall).toBeTruthy();
     expect((patchCall?.[1] as RequestInit).headers).toBeTruthy();
+  });
+
+  it("re-reads the deployment until Kubernetes assigns the new rollback revision", async () => {
+    let patched = false;
+    let readsAfterPatch = 0;
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/deployments/checkout-api") && (!init?.method || init.method === "GET")) {
+        if (!patched) return jsonResponse(deployment);
+        readsAfterPatch += 1;
+        return jsonResponse({
+          ...deployment,
+          metadata: {
+            ...deployment.metadata,
+            annotations: {
+              "deployment.kubernetes.io/revision": readsAfterPatch < 2 ? "2" : "3",
+            },
+          },
+        });
+      }
+      if (url.endsWith("/replicasets")) return jsonResponse(replicaSets);
+      if (url.endsWith("/deployments/checkout-api") && init?.method === "PATCH") {
+        patched = true;
+        return jsonResponse({
+          metadata: {
+            name: "checkout-api",
+            annotations: { "deployment.kubernetes.io/revision": "2" },
+          },
+        });
+      }
+      return jsonResponse({ message: url }, 404);
+    });
+    const client = new K8sClient({
+      apiUrl: "https://k8s.example",
+      token: "token",
+      namespace: "incident-demo",
+      deployment: "checkout-api",
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      sleepImpl: async () => undefined,
+    });
+    const result = await client.rollback("checkout-api");
+    expect(result.revision).toBe("3");
+    expect(result.summary).toMatch(/last good version/);
+    expect(result.summary).toMatch(/revision 3/);
+    expect(result.summary).not.toMatch(/new revision 2/);
+  });
+
+  it("omits the new revision number when Kubernetes has not assigned one yet", async () => {
+    let patched = false;
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/deployments/checkout-api") && (!init?.method || init.method === "GET")) {
+        return jsonResponse(deployment);
+      }
+      if (url.endsWith("/replicasets")) return jsonResponse(replicaSets);
+      if (url.endsWith("/deployments/checkout-api") && init?.method === "PATCH") {
+        patched = true;
+        return jsonResponse(deployment);
+      }
+      return jsonResponse({ message: url }, 404);
+    });
+    const client = new K8sClient({
+      apiUrl: "https://k8s.example",
+      token: "token",
+      namespace: "incident-demo",
+      deployment: "checkout-api",
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      sleepImpl: async () => undefined,
+    });
+    const result = await client.rollback("checkout-api");
+    expect(patched).toBe(true);
+    expect(result.revision).toBe("");
+    expect(result.summary).toMatch(/last good version/);
+    expect(result.summary).not.toMatch(/revision 2/);
   });
 
   it("scales through the deployments/scale subresource", async () => {

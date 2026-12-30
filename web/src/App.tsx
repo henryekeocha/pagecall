@@ -39,7 +39,8 @@ function ClampedText({ text, limit = 180 }: { text: string; limit?: number }) {
 }
 
 export default function App() {
-  const fixture = new URLSearchParams(window.location.search).get("fixture") === "layout";
+  const fixture =
+    import.meta.env.DEV && new URLSearchParams(window.location.search).get("fixture") === "layout";
   const live = useIncidentSocket(!fixture);
   const snapshot = fixture ? LAYOUT_FIXTURE : live.snapshot;
   const setSnapshot = live.setSnapshot;
@@ -54,6 +55,13 @@ export default function App() {
   const [simText, setSimText] = useState("What's the status of checkout-api?");
   const [now, setNow] = useState(Date.now());
   const [twilioConfigured, setTwilioConfigured] = useState(false);
+  const [showEarlierTurns, setShowEarlierTurns] = useState(false);
+  const [compactViewport, setCompactViewport] = useState(
+    () => typeof window !== "undefined" && window.matchMedia("(max-width: 1279px)").matches,
+  );
+  const [phoneViewport, setPhoneViewport] = useState(
+    () => typeof window !== "undefined" && window.matchMedia("(max-width: 767px)").matches,
+  );
   const simRef = useRef<WebSocket | null>(null);
   const transcriptPane = useRef<HTMLDivElement | null>(null);
   const stickToBottom = useRef(true);
@@ -82,9 +90,25 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    const compact = window.matchMedia("(max-width: 1279px)");
+    const phoneQuery = window.matchMedia("(max-width: 767px)");
+    const sync = () => {
+      setCompactViewport(compact.matches);
+      setPhoneViewport(phoneQuery.matches);
+    };
+    sync();
+    compact.addEventListener("change", sync);
+    phoneQuery.addEventListener("change", sync);
+    return () => {
+      compact.removeEventListener("change", sync);
+      phoneQuery.removeEventListener("change", sync);
+    };
+  }, []);
+
+  useEffect(() => {
     const pane = transcriptPane.current;
     if (pane && stickToBottom.current) pane.scrollTop = pane.scrollHeight;
-  }, [snapshot?.transcripts.length, partial?.text]);
+  }, [snapshot?.transcripts.length, partial?.text, showEarlierTurns]);
 
   const mttr = useMemo(() => {
     if (!snapshot?.startedAt) return null;
@@ -96,6 +120,13 @@ export default function App() {
     ...(snapshot?.transcripts ?? []),
     ...(partial ? [partial] : []),
   ];
+  const recentTurnLimit = 4;
+  const hiddenTurnCount =
+    phoneViewport && !showEarlierTurns ? Math.max(0, turns.length - recentTurnLimit) : 0;
+  const visibleTurns = hiddenTurnCount > 0 ? turns.slice(-recentTurnLimit) : turns;
+  const incidentActive = Boolean(
+    snapshot && snapshot.incidentId !== "STANDBY" && snapshot.status !== "idle",
+  );
 
   async function run(label: string, fn: () => Promise<IncidentSnapshot>) {
     setBusy(label);
@@ -133,7 +164,7 @@ export default function App() {
     });
   }
 
-  async function sendSimPrompt() {
+  async function connectSim() {
     if (!snapshot || snapshot.incidentId === "STANDBY") {
       setNotice("Inject a SEV1 fault before starting the simulator.");
       return;
@@ -142,8 +173,26 @@ export default function App() {
       if (!simRef.current || simRef.current.readyState !== WebSocket.OPEN) {
         await connectSimulator(snapshot.incidentId);
       }
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : "Simulator failed");
+    }
+  }
+
+  async function sendSimPrompt() {
+    if (!snapshot || snapshot.incidentId === "STANDBY") {
+      setNotice("Inject a SEV1 fault before starting the simulator.");
+      return;
+    }
+    if (!simText.trim()) {
+      setNotice("Type a prompt before sending it.");
+      return;
+    }
+    try {
+      if (!simRef.current || simRef.current.readyState !== WebSocket.OPEN) {
+        await connectSimulator(snapshot.incidentId);
+      }
       simRef.current?.send(
-        JSON.stringify({ type: "prompt", voicePrompt: simText, last: true }),
+        JSON.stringify({ type: "prompt", voicePrompt: simText.trim(), last: true }),
       );
     } catch (err) {
       setNotice(err instanceof Error ? err.message : "Simulator failed");
@@ -260,6 +309,17 @@ export default function App() {
             {error || notice}
           </p>
         )}
+        {compactViewport && incidentActive && (
+          <div className="compact-pin mt-2 flex items-center justify-between gap-3 rounded-lg border border-amber-400/30 bg-amber-500/10 px-3 py-2">
+            <div>
+              <div className="text-[11px] uppercase tracking-[0.16em] text-amber-200">Verbal confirmation PIN</div>
+              <p className="text-xs text-[var(--muted)]">Keep this nearby while the incident is active.</p>
+            </div>
+            <div className="mono text-2xl font-semibold tracking-[0.22em] text-amber-300">
+              {snapshot?.pin ?? "----"}
+            </div>
+          </div>
+        )}
       </header>
 
       <main className="war-grid">
@@ -283,7 +343,25 @@ export default function App() {
                 Inject a fault, then place a call or use the ConversationRelay simulator.
               </p>
             )}
-            {turns.map((turn) => (
+            {hiddenTurnCount > 0 && (
+              <button
+                type="button"
+                className="w-full rounded-lg border border-[var(--line)] px-3 py-2 text-left text-xs text-[var(--cyan)]"
+                onClick={() => setShowEarlierTurns(true)}
+              >
+                Show {hiddenTurnCount} earlier {hiddenTurnCount === 1 ? "turn" : "turns"}
+              </button>
+            )}
+            {phoneViewport && showEarlierTurns && turns.length > recentTurnLimit && (
+              <button
+                type="button"
+                className="w-full rounded-lg border border-[var(--line)] px-3 py-2 text-left text-xs text-[var(--cyan)]"
+                onClick={() => setShowEarlierTurns(false)}
+              >
+                Show recent turns only
+              </button>
+            )}
+            {visibleTurns.map((turn) => (
               <article
                 key={`${turn.id}-${turn.ts}-${turn.text}`}
                 className={`rounded-xl border px-3 py-2 ${
@@ -418,15 +496,17 @@ export default function App() {
             <h2 className="mb-2 text-sm font-semibold uppercase tracking-[0.18em] text-[var(--muted)]">
               Safety Guardrail
             </h2>
-            <div className="rounded-xl border border-amber-400/30 bg-amber-500/10 p-3 text-center">
-              <div className="text-xs uppercase tracking-[0.2em] text-amber-200">Verbal confirmation PIN</div>
-              <div className="mono mt-1 text-3xl font-semibold tracking-[0.28em] text-amber-300">
-                {snapshot?.pin ?? "----"}
+            {!compactViewport && (
+              <div className="rounded-xl border border-amber-400/30 bg-amber-500/10 p-3 text-center">
+                <div className="text-xs uppercase tracking-[0.2em] text-amber-200">Verbal confirmation PIN</div>
+                <div className="mono mt-1 text-3xl font-semibold tracking-[0.28em] text-amber-300">
+                  {snapshot?.pin ?? "----"}
+                </div>
+                <p className="mt-1 text-xs text-[var(--muted)]">
+                  Rollback and scale stay blocked until the caller reads this PIN back.
+                </p>
               </div>
-              <p className="mt-1 text-xs text-[var(--muted)]">
-                Rollback and scale stay blocked until the caller reads this PIN back.
-              </p>
-            </div>
+            )}
             <div className="guardrail-pane scroll-pane mt-3 space-y-2">
               {(snapshot?.guardrails ?? []).length === 0 && (
                 <p className="text-sm text-[var(--muted)]">No mutating actions attempted yet.</p>
@@ -459,11 +539,11 @@ export default function App() {
             )}
           </div>
 
-          <div className="panel p-3">
-            <h2 className="mb-2 text-sm font-semibold uppercase tracking-[0.18em] text-[var(--muted)]">
+          <details className="panel simulator-panel p-3">
+            <summary className="cursor-pointer text-sm font-semibold uppercase tracking-[0.18em] text-[var(--muted)]">
               ConversationRelay Simulator
-            </h2>
-            <p className="mb-2 text-xs leading-5 text-[var(--muted)]">
+            </summary>
+            <p className="mt-2 mb-2 text-xs leading-5 text-[var(--muted)]">
               Review the voice loop without a phone. Connect, send a prompt, then barge in while the commander is speaking.
             </p>
             <label className="sr-only" htmlFor="sim-prompt">
@@ -478,10 +558,17 @@ export default function App() {
             <div className="flex flex-wrap gap-2">
               <button
                 type="button"
+                className="rounded-lg border border-[var(--line)] px-3 py-2 text-sm"
+                onClick={() => void connectSim()}
+              >
+                {simOn ? "Connected" : "Connect"}
+              </button>
+              <button
+                type="button"
                 className="rounded-lg bg-cyan-400 px-3 py-2 text-sm font-semibold text-slate-950"
                 onClick={() => void sendSimPrompt()}
               >
-                {simOn ? "Send prompt" : "Connect and send"}
+                Send prompt
               </button>
               <button
                 type="button"
@@ -491,7 +578,7 @@ export default function App() {
                 Barge in
               </button>
             </div>
-          </div>
+          </details>
         </section>
       </main>
       <p className="px-1 text-xs text-[var(--muted)]">

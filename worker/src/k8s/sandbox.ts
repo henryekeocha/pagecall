@@ -228,7 +228,7 @@ export class SandboxK8sClient implements ClusterClient {
     await this.store.set(next);
     return {
       revision: next.currentRevision,
-      summary: `Restored the previous healthy template. Sandbox recorded that rollback as revision ${next.currentRevision}. Ready replicas are recovering.`,
+      summary: `Rolled back to the last good version. The service is coming back on revision ${next.currentRevision}.`,
     };
   }
 

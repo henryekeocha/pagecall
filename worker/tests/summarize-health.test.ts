@@ -51,13 +51,26 @@ describe("cluster health summaries", () => {
       revision: "17",
     });
     expect(summary).toContain("2 older pods are still serving");
-    expect(summary).toContain("failing to start");
+    expect(summary).toContain("1 pod is failing to start");
+    expect(summary).not.toContain("has 1 pod is failing");
     expect(summary).not.toContain("0 of 3 current replicas are ready");
   });
 
   it("keeps plural grammar for zero or many failing pods", () => {
     expect(summarizeHealth(unhealthy(0))).toContain("0 pods are failing");
     expect(summarizeHealth(unhealthy(3))).toContain("3 pods are failing");
+  });
+
+  it("does not mention shutting down pods after they are gone", () => {
+    const summary = summarizeHealth({
+      ...unhealthy(0),
+      healthy: true,
+      readyReplicas: 3,
+      terminatingPods: 0,
+    });
+    expect(summary).not.toMatch(/shutting down/);
+    expect(summary).toContain("All 3 replicas are ready");
+    expect(summary).not.toContain("3 of 3");
   });
 
   it("does not treat terminating leftover pods as current failures", () => {

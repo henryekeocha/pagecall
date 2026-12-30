@@ -45,8 +45,27 @@ export class K8sClient implements ClusterClient {
       namespace: string;
       deployment: string;
       fetchImpl?: FetchImpl;
+      sleepImpl?: (ms: number) => Promise<void>;
     },
   ) {}
+
+  private async sleep(ms: number): Promise<void> {
+    if (this.options.sleepImpl) {
+      await this.options.sleepImpl(ms);
+      return;
+    }
+    await new Promise((resolve) => setTimeout(resolve, ms));
+  }
+
+  private async readAssignedRevision(name: string, previous: string): Promise<string | null> {
+    for (let attempt = 0; attempt < 8; attempt += 1) {
+      const updated = await this.getDeployment(name);
+      const assigned = replicaRevision(updated.metadata);
+      if (assigned && assigned !== "0" && assigned !== previous) return assigned;
+      if (attempt < 7) await this.sleep(200);
+    }
+    return null;
+  }
 
   private get fetchImpl(): FetchImpl {
     return resolveFetch(this.options.fetchImpl);
@@ -304,12 +323,12 @@ export class K8sClient implements ClusterClient {
         body: JSON.stringify(operations),
       },
     );
-    const restored = replicaRevision(previous.metadata);
-    const updated = await this.getDeployment(name);
-    const assigned = replicaRevision(updated.metadata);
+    const assigned = await this.readAssignedRevision(name, fromRevision);
     return {
-      revision: assigned,
-      summary: `Restored the revision ${restored} template. Kubernetes assigned new revision ${assigned} for that rollback. Watch ready replicas climb as pods restart.`,
+      revision: assigned ?? "",
+      summary: assigned
+        ? `Rolled back to the last good version. The service is coming back on revision ${assigned}.`
+        : "Rolled back to the last good version. The service is coming back.",
     };
   }
 

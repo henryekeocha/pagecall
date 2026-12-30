@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   acknowledgementFor,
+  holdingLine,
   callerAskedForHuman,
   isAmbiguousHandoff,
   isClosingRemark,
@@ -35,5 +36,27 @@ describe("conversation acknowledgements and handoff intent", () => {
     expect(acknowledgementFor("check health", [{ id: "1", name: "get_cluster_health", arguments: {} }], 1)).not.toBe(
       acknowledgementFor("check health", [{ id: "1", name: "get_cluster_health", arguments: {} }], 0),
     );
+  });
+
+  it("does not acknowledge cut-to-the-chase with a logs line", () => {
+    const ack = acknowledgementFor(
+      "Cut to the chase.",
+      [{ id: "1", name: "read_error_logs", arguments: {} }],
+      0,
+    );
+    expect(ack).toBeNull();
+  });
+
+  it("does not treat a postmortem request as a logs check", () => {
+    expect(holdingLine("Please log the postmortem.")).toBeNull();
+    expect(
+      acknowledgementFor("Please log the postmortem.", [{ id: "1", name: "read_error_logs", arguments: {} }], 0),
+    ).toBeNull();
+    expect(holdingLine("Roll it back.")).toBeNull();
+    expect(holdingLine("Yeah, that makes sense.")).toBeNull();
+    expect(holdingLine("Wait, cut to the chase. What should we do?")).toBeNull();
+    expect(holdingLine("What is the status?")).not.toMatch(/I'll check the service/);
+    expect(holdingLine("Check the logs.")).not.toMatch(/I'll check the logs/);
+    expect(holdingLine("The confirmation PIN is 4821.")).toBeTruthy();
   });
 });

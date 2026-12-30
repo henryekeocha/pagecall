@@ -111,7 +111,7 @@ export class DemoSreClient implements LlmClient {
 
     if (/sms|postmortem|text me/.test(user)) {
       if (postmortemDone) {
-        yield* emit("The postmortem is already logged on the incident page.", request.signal);
+        yield* emit("It's already saved in the War Room, along with the rollback details.", request.signal);
         return;
       }
       yield {
@@ -225,16 +225,18 @@ function replyAfterTool(
       : "Checkout API is healthy. All desired replicas are ready.";
   }
   if (name === "inspect_recent_deploys") {
-    return "The latest revision shipped a release candidate image. The previous revision was the last healthy build. A rollback is the fastest recovery if you confirm with the PIN.";
+    return "The latest revision shipped a release candidate image. A rollback is the fastest recovery if you want to proceed.";
   }
   if (name === "read_error_logs") {
-    return "The failing pods are exiting because CHECKOUT_DB_DSN is missing. That matches a bad config rollout. I recommend rollback. Read me the 4-digit PIN when you are ready.";
+    return "The failing pods are exiting because CHECKOUT_DB_DSN is missing. I recommend rolling back when you are ready.";
   }
   if (name === "rollback_deployment") {
     if (/blocked|did not match|required/i.test(content)) {
       return "Rollback is blocked. The confirmation PIN was missing or wrong. Please read the 4-digit PIN again.";
     }
-    return "Rollback is in progress. Checkout API is returning to the previous healthy revision. I will confirm once replicas recover.";
+    return postmortemDone
+      ? "Checkout API is healthy on the previous revision. The postmortem is saved in the War Room."
+      : "Checkout API is healthy on the previous revision.";
   }
   if (name === "scale_deployment") {
     if (/blocked|did not match|required/i.test(content)) {
