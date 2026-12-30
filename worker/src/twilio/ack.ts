@@ -79,16 +79,16 @@ export function holdingLine(userText: string, turnIndex = 0, previous?: string |
     return null;
   }
   if (/\b(error logs?|air logs?|check the logs|look at the logs|logs)\b/i.test(userText) && !/\bpostmortem\b/i.test(userText)) {
-    return pickAck(["I'll check the logs.", "Looking at the logs now."], turnIndex, previous);
+    return pickAck(["Give me a second on the logs.", "I'm checking the error logs."], turnIndex, previous);
   }
   if (/\b(deploy|revision|rollout)\b/i.test(userText)) {
-    return pickAck(["I'll check the recent deploys.", "Looking at the rollout history."], turnIndex, previous);
+    return pickAck(["Give me a second on the rollout.", "I'm checking the recent deploys."], turnIndex, previous);
   }
   if (/\b(everything|what do you know|full picture)\b/i.test(userText)) {
-    return pickAck(["I'll pull the incident details together.", "Give me a moment to gather that."], turnIndex, previous);
+    return pickAck(["Give me a moment.", "I'm pulling that together."], turnIndex, previous);
   }
   if (/\b(health|status|going on|recheck)\b/i.test(userText)) {
-    return pickAck(["I'll check the service.", "Looking at the service now."], turnIndex, previous);
+    return pickAck(["Give me a second.", "I'm checking the service."], turnIndex, previous);
   }
   return null;
 }

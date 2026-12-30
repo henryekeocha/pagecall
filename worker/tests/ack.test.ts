@@ -55,5 +55,7 @@ describe("conversation acknowledgements and handoff intent", () => {
     expect(holdingLine("Roll it back.")).toBeNull();
     expect(holdingLine("Yeah, that makes sense.")).toBeNull();
     expect(holdingLine("Wait, cut to the chase. What should we do?")).toBeNull();
+    expect(holdingLine("What is the status?")).not.toMatch(/I'll check the service/);
+    expect(holdingLine("Check the logs.")).not.toMatch(/I'll check the logs/);
   });
 });

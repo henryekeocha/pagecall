@@ -225,10 +225,10 @@ function replyAfterTool(
       : "Checkout API is healthy. All desired replicas are ready.";
   }
   if (name === "inspect_recent_deploys") {
-    return "The latest revision shipped a release candidate image. The previous revision was the last healthy build. A rollback is the fastest recovery if you confirm with the PIN.";
+    return "The latest revision shipped a release candidate image. A rollback is the fastest recovery if you want to proceed.";
   }
   if (name === "read_error_logs") {
-    return "The failing pods are exiting because CHECKOUT_DB_DSN is missing. That matches a bad config rollout. I recommend rollback. Read me the 4-digit PIN when you are ready.";
+    return "The failing pods are exiting because CHECKOUT_DB_DSN is missing. I recommend rolling back when you are ready.";
   }
   if (name === "rollback_deployment") {
     if (/blocked|did not match|required/i.test(content)) {

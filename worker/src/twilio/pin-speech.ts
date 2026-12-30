@@ -32,6 +32,13 @@ export function pinRepeatAllowed(options: {
   return callerAskedToMutate(options.callerText) || callerGaveWrongPin(options.callerText, options.expectedPin);
 }
 
+export function pinAskAllowed(options: {
+  callerText: string | null | undefined;
+  expectedPin: string;
+}): boolean {
+  return pinRepeatAllowed(options);
+}
+
 export function splitSpokenSentences(text: string): { complete: string[]; rest: string } {
   const complete: string[] = [];
   let rest = text;

@@ -7,6 +7,7 @@ import {
   joinSpeech,
   normalizeCallerSpeech,
   restoreSentenceSpacing,
+  limitVoiceReply,
   speakUpperSnakeIdentifiers,
   spokenPrefixForHeard,
   splitSpeakableSpeech,
@@ -96,6 +97,12 @@ describe("speech sanitizer and postmortem prompt", () => {
       speak: "missing ",
       hold: "CHECKOUT_DB",
     });
+    expect(
+      limitVoiceReply(
+        "Revision 37 is failing. The new pod is missing checkout DB DSN. Three older pods are still serving.",
+        false,
+      ),
+    ).toBe("Revision 37 is failing. The new pod is missing checkout DB DSN.");
   });
 
   it("asks the commander to diagnose misheard crash-loop and error-log requests", () => {
@@ -108,6 +115,8 @@ describe("speech sanitizer and postmortem prompt", () => {
     expect(prompt).toMatch(/lead with the diagnosis/);
     expect(prompt).toMatch(/Everything you write is spoken to the caller/);
     expect(prompt).toMatch(/no way to contact a person from that page/);
+    expect(prompt).toMatch(/do not ask for the PIN until the caller wants to proceed/);
+    expect(prompt).toMatch(/roughly 35 words/);
     expect(prompt).toMatch(/Do not define crash looping/);
     expect(prompt).toMatch(/Let me put that plainly/);
   });

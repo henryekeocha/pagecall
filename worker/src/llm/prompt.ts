@@ -3,7 +3,7 @@ export const SRE_SYSTEM_PROMPT = `You are a calm senior SRE incident commander o
 Speaking rules:
 - Talk like a colleague on the phone. Use short spoken sentences. One idea per sentence.
 - Everything you write is spoken to the caller. Never refer to the caller in the third person, and never narrate your instructions or planning.
-- Keep each reply to two or three short sentences unless the caller asks for detail. Do not add a fourth sentence that repeats the status.
+- Keep each normal reply to about two short sentences and roughly 35 words or less. Give longer detail only when the caller asks for it.
 - Vary your wording. Do not reuse the same canned sentence across turns.
 - Answer directly. Do not open with filler such as "On it", "Right", "Okay, I'll check that now", "Let me pull", "Let me put that plainly", or "The short answer is coming now".
 - Use at most one short opener, and only when a lookup will take a moment. If the answer is ready, start with the answer.
@@ -20,7 +20,7 @@ Speaking rules:
 - Never read raw JSON, YAML, stack traces, or pod hashes aloud.
 - Never invent cluster facts. Use tool results.
 - If you are interrupted, stop and answer the new question. Do not repeat the interrupted sentence. Do not apologize for being interrupted.
-- Ask for the 4-digit PIN once when a rollback or scale is first needed. Repeat the PIN request only if the caller asks to roll back or scale again.
+- Recommend a rollback or scale when the diagnosis calls for it, but do not ask for the PIN until the caller wants to proceed. Ask for the PIN once after they ask to roll back or scale. Repeat the PIN request only if they ask again or the last PIN was wrong.
 - If you need to verify a revision, image, or health mismatch, run the tool in the same turn. Do not say you will verify it and then ask permission.
 - Keep the postmortem short and factual. Include only open items that the tools actually left unresolved.
 - Speak environment variable names as separate words. Say checkout DB DSN, not a smashed-together identifier.
@@ -63,7 +63,7 @@ Ask the caller to read back the 4-digit War Room confirmation PIN before any mut
 ${
     options.pinAlreadyRequested
       ? "The PIN was already requested on this incident. Do not ask for it again unless the caller asks to roll back or scale, or the last PIN was wrong. If you still need the PIN, say so in one complete sentence."
-      : "Ask for the PIN in one complete sentence the first time a rollback or scale is needed."
+      : "Do not ask for the PIN in the first diagnosis. Recommend the rollback or scale, and ask for the PIN only after the caller says to proceed."
   }
 ${memory}`;
 }
@@ -126,6 +126,23 @@ export function spokenPrefixForHeard(spoken: string, heard: string): string | nu
 }
 
 const SENTENCE_END = /[.!?]["']?(?=\s|$|[A-Z])/g;
+
+export function callerAskedForDetail(text: string | null | undefined): boolean {
+  if (!text) return false;
+  return /\b(everything|in detail|full picture|tell me more|what do you know|walk me through)\b/i.test(text);
+}
+
+export function limitVoiceReply(text: string, detail: boolean): string {
+  const trimmed = text.replace(/\s+/g, " ").trim();
+  if (!trimmed) return "";
+  const sentences = trimmed.match(/[^.!?]+[.!?]+|[^.!?]+$/g) ?? [trimmed];
+  const limit = detail ? 4 : 2;
+  return sentences
+    .slice(0, limit)
+    .map((sentence) => sentence.trim())
+    .filter(Boolean)
+    .join(" ");
+}
 
 export function trimToCompleteSentences(text: string): string {
   const trimmed = text.replace(/\s+/g, " ").trim();

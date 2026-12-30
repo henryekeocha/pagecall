@@ -1,6 +1,8 @@
 import type { LlmClient } from "../llm/types";
 import {
+  callerAskedForDetail,
   joinSpeech,
+  limitVoiceReply,
   normalizeCallerSpeech,
   redactInternalConfig,
   restoreSentenceSpacing,
@@ -12,17 +14,16 @@ import {
 } from "../llm/prompt";
 import type { ChatMessage, LlmToolCall } from "../types";
 import { auditArgs, executeTool, type ToolResult, type ToolRuntime } from "../tools/execute";
-import { acknowledgementFor, holdingLine } from "./ack";
-import { extractPin, verifyPin } from "../tools/pin";
-import { isMutatingTool } from "../tools/definitions";
+import { holdingLine } from "./ack";
 import {
   isPinFollowOn,
   isPinRequest,
   looksLikePinAskFragment,
-  pinRepeatAllowed,
+  pinAskAllowed,
   splitSpokenSentences,
   stripPinRequests,
 } from "./pin-speech";
+import { relayDiagnostic } from "./diagnostics";
 
 const MAX_CALL_MESSAGES = 80;
 const MAX_MESSAGE_CHARS = 1200;
@@ -85,6 +86,9 @@ export class ConversationSession {
   private pendingSentence = "";
   private truncatedReply = false;
   private dropPinFollowOn = false;
+  private lastRelayAt: number | null = null;
+  private spokenSentences = 0;
+  private allowDetail = false;
 
   constructor(
     private readonly llm: LlmClient,
@@ -172,10 +176,15 @@ export class ConversationSession {
 
   async handleRaw(raw: string): Promise<void> {
     const message = parseRelayMessage(raw);
+    const at = Date.now();
+    const sincePreviousMs = this.lastRelayAt === null ? null : at - this.lastRelayAt;
+    this.lastRelayAt = at;
     if (!message) {
+      console.log(JSON.stringify({ event: "conversation_relay", type: "unrecognized", at, sincePreviousMs }));
       await this.hooks.onTranscript("system", "Ignored an unrecognized ConversationRelay message.");
       return;
     }
+    console.log(JSON.stringify(relayDiagnostic(message, { at, sincePreviousMs })));
     await this.handle(message);
   }
 
@@ -310,18 +319,13 @@ export class ConversationSession {
     }
   }
 
-  private pinWasRequested(): boolean {
-    return this.pinRequested || Boolean(this.hooks.pinAlreadyRequested?.());
-  }
-
   private notePinRequested(): void {
     this.pinRequested = true;
     this.hooks.markPinRequested?.();
   }
 
   private shouldStripPinRequests(): boolean {
-    if (!this.pinWasRequested()) return false;
-    return !pinRepeatAllowed({
+    return !pinAskAllowed({
       callerText: this.lastCallerText,
       expectedPin: this.hooks.toolRuntime().pin,
     });
@@ -329,9 +333,12 @@ export class ConversationSession {
 
   private emitSpeech(delta: string): void {
     if (!delta) return;
+    const limit = this.allowDetail ? 4 : 2;
+    if (this.spokenSentences >= limit) return;
     const joined = joinSpeech(this.spoken, delta);
     const outbound = joined.slice(this.spoken.length);
     this.spoken = joined;
+    if (/[.!?](?:\s|$)/.test(delta)) this.spokenSentences += 1;
     if (outbound) this.hooks.sendRelay(textToken(outbound, false));
     if (isPinRequest(this.spoken)) this.notePinRequested();
   }
@@ -391,6 +398,8 @@ export class ConversationSession {
     this.dropPinFollowOn = false;
     this.interruptedHeard = "";
     this.stripPinThisTurn = this.shouldStripPinRequests();
+    this.spokenSentences = 0;
+    this.allowDetail = callerAskedForDetail(this.lastCallerText);
     this.lastAck = "";
     let assistantText = "";
     let pendingTools: LlmToolCall[] = [];
@@ -435,20 +444,6 @@ export class ConversationSession {
         if (signal.aborted) return;
 
         if (pendingTools.length > 0) {
-          if (!assistantText.trim() && !acknowledged) {
-            const runtime = this.hooks.toolRuntime();
-            const mutating = pendingTools.find((tool) => isMutatingTool(tool.name));
-            const pinValue =
-              typeof mutating?.arguments?.pin === "string"
-                ? mutating.arguments.pin
-                : extractPin(this.lastCallerText) ?? "";
-            const pinOk = !mutating || verifyPin(pinValue, runtime.pin).ok;
-            const ack = pinOk
-              ? acknowledgementFor(this.lastCallerText, pendingTools, this.turnCount, this.lastAck)
-              : null;
-            if (ack) await this.speakAck(ack);
-            acknowledged = true;
-          }
           this.messages.push({
             role: "assistant",
             content: assistantText,
@@ -486,9 +481,10 @@ export class ConversationSession {
         }
 
         this.speakDelta("", true);
-        this.flushPinBuffer(true);
+        this.flushPinBuffer(!this.truncatedReply);
         if (this.truncatedReply) {
           this.pendingSentence = "";
+          this.pinSentence = "";
         } else if (this.pendingSentence.trim()) {
           this.emitSpeech(this.pendingSentence);
           this.pendingSentence = "";
@@ -503,6 +499,7 @@ export class ConversationSession {
           spokenBody = `${spokenBody.trim()}.`;
           this.emitSpeech(".");
         }
+        spokenBody = limitVoiceReply(spokenBody, this.allowDetail);
         if (!spokenBody) {
           spokenBody = this.stripPinThisTurn
             ? "The new revision is still the problem. Tell me what you want to check next."

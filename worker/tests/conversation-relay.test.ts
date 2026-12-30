@@ -121,13 +121,15 @@ describe("ConversationRelay protocol", () => {
       greeting: "Incident commander on the line.",
     });
     expect(twiml).toContain("<ConversationRelay");
-    expect(twiml).toContain('interruptible="true"');
+    expect(twiml).toContain('interruptible="any"');
+    expect(twiml).toContain('interruptSensitivity="high"');
+    expect(twiml).toContain('reportInputDuringAgentSpeech="any"');
     expect(twiml).toContain('url="wss://commander.example.workers.dev/ws/call/INC-1"');
     expect(twiml).toContain("welcomeGreeting=");
     expect(twiml).toContain('transcriptionProvider="Deepgram"');
     expect(twiml).toContain('speechModel="flux"');
     expect(twiml).not.toContain("speechTimeout=");
-    expect(twiml).toContain('eotThreshold="0.7"');
+    expect(twiml).toContain('eotThreshold="0.8"');
     expect(twiml).toContain('deepgramSmartFormat="true"');
     expect(twiml).toContain("checkout-api");
     expect(twiml).toContain("CrashLoopBackOff");
@@ -136,7 +138,6 @@ describe("ConversationRelay protocol", () => {
     expect(twiml).toContain("error logs");
     expect(twiml).toContain('echoPromptFiltering="true"');
     expect(twiml).toContain('welcomeGreetingInterruptible="dtmf"');
-    expect(twiml).toContain('interruptible="true"');
     expect(twiml).toContain('ignoreBackchannel="true"');
   });
 
@@ -165,7 +166,7 @@ describe("ConversationRelay protocol", () => {
       voicePrompt: "What is the status of checkout-api?",
       last: true,
     });
-    expect(spokenRelayText(sent)).toMatch(/Okay|Got it|On it|Alright|I'll check/);
+    expect(spokenRelayText(sent)).not.toMatch(/I'll check|Looking at the|pull the incident/);
     expect(spokenRelayText(sent)).toMatch(/Checkout API is healthy/);
   });
 
@@ -304,7 +305,7 @@ describe("ConversationRelay protocol", () => {
   it("restores a missing space after a spoken sentence boundary", async () => {
     const sent: unknown[] = [];
     const session = new ConversationSession(
-      new ScriptedSpeechClient(["The rollback is the safer fix.", "A rollback needs the PIN."]),
+      new ScriptedSpeechClient(["The rollback is the safer fix.", "The older pods are still serving."]),
       hooks(sent),
     );
     await session.handle({
@@ -312,7 +313,7 @@ describe("ConversationRelay protocol", () => {
       voicePrompt: "What next?",
       last: true,
     });
-    expect(spokenRelayText(sent)).toBe("The rollback is the safer fix. A rollback needs the PIN.");
+    expect(spokenRelayText(sent)).toBe("The rollback is the safer fix. The older pods are still serving.");
   });
 
   it("speaks CHECKOUT_DB_DSN as separate words instead of a smashed identifier", async () => {
@@ -411,7 +412,7 @@ describe("ConversationRelay protocol", () => {
     const transcripts: Array<{ text: string; interrupted?: boolean; partial?: boolean }> = [];
     const sent: unknown[] = [];
     const session = new ConversationSession(
-      new ScriptedSpeechClient(["I'll check the logs. One new pod is crash looping. It fails at startup."]),
+      new ScriptedSpeechClient(["I'll check the logs. One new pod is crash looping."]),
       {
         ...hooks(sent),
         onTranscript: (role, text, extra) => {
@@ -422,12 +423,12 @@ describe("ConversationRelay protocol", () => {
     await session.handle({ type: "prompt", voicePrompt: "What is going on?", last: true });
     await session.handle({
       type: "interrupt",
-      utteranceUntilInterrupt: "One new pod is crash looping.It fails at startup.",
+      utteranceUntilInterrupt: "One new pod is crash looping.",
       durationUntilInterruptMs: 900,
     });
     const finals = transcripts.filter((turn) => turn.text && !turn.partial);
     expect(finals.at(-1)).toMatchObject({
-      text: "I'll check the logs. One new pod is crash looping. It fails at startup.",
+      text: "I'll check the logs. One new pod is crash looping.",
       interrupted: true,
     });
   });
@@ -487,6 +488,69 @@ describe("ConversationRelay protocol", () => {
     await prompt;
     expect(order).toEqual(["setup-start", "setup-done", "caller:What's the status of checkout-api?"]);
     expect(spokenRelayText(sent)).toMatch(/Checkout API is healthy/);
+  });
+
+  it("does not ask for the PIN in the first diagnosis", async () => {
+    const sent: unknown[] = [];
+    const session = new ConversationSession(
+      new ScriptedSpeechClient([
+        "Revision 37 is failing because checkout DB DSN is missing. I recommend rolling back. Please read back the 4-digit confirmation PIN.",
+      ]),
+      hooks(sent),
+    );
+    await session.handle({ type: "setup", callSid: "SIM", from: "+15555550100" });
+    await session.handle({ type: "prompt", voicePrompt: "What is going on with checkout-api?", last: true });
+    expect(spokenRelayText(sent)).toMatch(/recommend rolling back/);
+    expect(spokenRelayText(sent)).not.toMatch(/PIN/);
+  });
+
+  it("keeps a normal reply to two complete sentences", async () => {
+    const transcripts: string[] = [];
+    const sent: unknown[] = [];
+    const session = new ConversationSession(
+      new ScriptedSpeechClient([
+        "Revision 37 is failing. The new pod is missing checkout DB DSN. Three older pods are still serving. I recommend rolling back.",
+      ]),
+      {
+        ...hooks(sent),
+        onTranscript: (role, text, extra) => {
+          if (role === "agent" && text && !extra?.partial) transcripts.push(text);
+        },
+      },
+    );
+    await session.handle({ type: "prompt", voicePrompt: "What is going on?", last: true });
+    expect(spokenRelayText(sent).trim()).toBe(
+      "Revision 37 is failing. The new pod is missing checkout DB DSN.",
+    );
+    expect(transcripts.at(-1)).toBe("Revision 37 is failing. The new pod is missing checkout DB DSN.");
+  });
+
+  it("logs relay diagnostics without transcript text or phone numbers", async () => {
+    const lines: string[] = [];
+    const original = console.log;
+    console.log = (value?: unknown) => {
+      lines.push(String(value));
+    };
+    try {
+      const sent: unknown[] = [];
+      const session = new ConversationSession(new ScriptedSpeechClient(["Checkout API is healthy."]), hooks(sent));
+      await session.handleRaw(
+        JSON.stringify({ type: "setup", callSid: "CA123", from: "+15555550100", to: "+15555550199" }),
+      );
+      await session.handleRaw(JSON.stringify({ type: "prompt", voicePrompt: "What is the status?", last: true }));
+      await session.handleRaw(
+        JSON.stringify({ type: "interrupt", utteranceUntilInterrupt: "Hold on", durationUntilInterruptMs: 420 }),
+      );
+    } finally {
+      console.log = original;
+    }
+    const joined = lines.join("\n");
+    expect(joined).toContain('"type":"setup"');
+    expect(joined).toContain('"type":"prompt"');
+    expect(joined).toContain('"durationUntilInterruptMs":420');
+    expect(joined).not.toContain("+15555550100");
+    expect(joined).not.toContain("What is the status?");
+    expect(joined).not.toContain("Hold on");
   });
 
   it("asks for the PIN on the first request, then strips later unsolicited PIN requests without dropping other speech", async () => {
