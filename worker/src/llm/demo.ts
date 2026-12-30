@@ -234,7 +234,7 @@ function replyAfterTool(
     if (/blocked|did not match|required/i.test(content)) {
       return "Rollback is blocked. The confirmation PIN was missing or wrong. Please read the 4-digit PIN again.";
     }
-    return "Rollback is in progress. Checkout API is returning to the previous healthy revision. I will confirm once replicas recover.";
+    return "Checkout API is rolling back to the previous healthy revision.";
   }
   if (name === "scale_deployment") {
     if (/blocked|did not match|required/i.test(content)) {

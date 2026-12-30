@@ -57,5 +57,6 @@ describe("conversation acknowledgements and handoff intent", () => {
     expect(holdingLine("Wait, cut to the chase. What should we do?")).toBeNull();
     expect(holdingLine("What is the status?")).not.toMatch(/I'll check the service/);
     expect(holdingLine("Check the logs.")).not.toMatch(/I'll check the logs/);
+    expect(holdingLine("The confirmation PIN is 4821.")).toBeTruthy();
   });
 });

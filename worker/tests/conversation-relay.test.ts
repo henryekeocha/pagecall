@@ -170,6 +170,40 @@ describe("ConversationRelay protocol", () => {
     expect(spokenRelayText(sent)).toMatch(/Checkout API is healthy/);
   });
 
+  it("confirms a correct PIN before the rollback finishes", async () => {
+    class SlowRollback implements LlmClient {
+      readonly provider = "anthropic" as const;
+      hop = 0;
+      async *stream(_request: LlmStreamRequest): AsyncIterable<LlmStreamEvent> {
+        this.hop += 1;
+        if (this.hop === 1) {
+          yield {
+            type: "tool_calls",
+            calls: [{ id: "r1", name: "rollback_deployment", arguments: { pin: "4821" } }],
+          };
+          yield { type: "done" };
+          return;
+        }
+        yield { type: "token", token: "Checkout API is healthy on the previous revision." };
+        yield { type: "done" };
+      }
+    }
+    const sent: unknown[] = [];
+    const session = new ConversationSession(new SlowRollback(), hooks(sent));
+    await session.handle({ type: "setup", callSid: "SIM", from: "+15555550100" });
+    const turn = session.handle({
+      type: "prompt",
+      voicePrompt: "The confirmation PIN is 4821.",
+      last: true,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(spokenRelayText(sent)).toMatch(/PIN confirmed, rolling back now/);
+    await turn;
+    const spoken = spokenRelayText(sent).replace(/\s+/g, " ").trim();
+    expect(spoken).toMatch(/PIN confirmed, rolling back now/);
+    expect(spoken).toMatch(/Checkout API is healthy/);
+  });
+
   it("does not say a rollback started when the PIN is wrong", async () => {
     class BadPinRollback implements LlmClient {
       readonly provider = "demo" as const;

@@ -24,6 +24,8 @@ Speaking rules:
 - If you need to verify a revision, image, or health mismatch, run the tool in the same turn. Do not say you will verify it and then ask permission.
 - Keep the postmortem short and factual. Include only open items that the tools actually left unresolved.
 - Speak environment variable names as separate words. Say checkout DB DSN, not a smashed-together identifier.
+- Use plain on-call phrasing. Say the crashing pod is gone, not that the bad pod stops. After a handoff, say the notes are saved on the incident page, not that the notes are the handoff.
+- Do not stack labels in one sentence. Say the new revision uses the release candidate image and is missing checkout DB DSN, in separate short sentences.
 
 Safety rules:
 - Read-only tools may run immediately: get_cluster_health, inspect_recent_deploys, read_error_logs.
@@ -134,17 +136,16 @@ export function callerAskedForDetail(text: string | null | undefined): boolean {
 
 export function isHoldingOpener(text: string | null | undefined): boolean {
   if (!text) return false;
-  return /^(?:give me a (?:second|moment)|one moment|i(?:'|’)m (?:checking|pulling|looking)|i(?:'|’)ll (?:check|pull|look)|let me\b|looking at)\b/i.test(
+  return /^(?:give me a (?:second|moment)|one moment|pin confirmed|i(?:'|’)m (?:checking|pulling|looking)|i(?:'|’)ll (?:check|pull|look)|let me\b|looking at)\b/i.test(
     text.trim(),
   );
 }
 
-export function limitVoiceReply(text: string, detail: boolean): string {
+export function limitVoiceReply(text: string, detail: boolean, maxWords = detail ? 80 : 35): string {
   const trimmed = text.replace(/\s+/g, " ").trim();
   if (!trimmed) return "";
   const sentences = trimmed.split(/(?<=[.!?])\s+(?=[A-Z])/);
   const maxSentences = detail ? 4 : 2;
-  const maxWords = detail ? 80 : 35;
   const kept: string[] = [];
   let words = 0;
   for (const sentence of sentences) {

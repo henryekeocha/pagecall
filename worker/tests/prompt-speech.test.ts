@@ -128,6 +128,8 @@ describe("speech sanitizer and postmortem prompt", () => {
     expect(prompt).toMatch(/no way to contact a person from that page/);
     expect(prompt).toMatch(/do not ask for the PIN until the caller wants to proceed/);
     expect(prompt).toMatch(/roughly 35 words/);
+    expect(prompt).toMatch(/plain on-call phrasing/);
+    expect(prompt).toMatch(/separate short sentences/);
     expect(prompt).toMatch(/Do not define crash looping/);
     expect(prompt).toMatch(/Let me put that plainly/);
   });

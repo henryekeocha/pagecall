@@ -75,6 +75,9 @@ export function holdingLine(userText: string, turnIndex = 0, previous?: string |
   if (isClosingRemark(userText)) return null;
   if (/\b(postmortem|escalat|get someone|hand off|handoff)\b/i.test(userText)) return null;
   if (/\b(roll(?:\s+it|\s+that|\s+this)?\s*back|rollback)\b/i.test(userText)) return null;
+  if (/\b(?:pin|confirmation)\b/i.test(userText) || /\b\d{4}\b/.test(userText)) {
+    return pickAck(["Give me a second.", "I'm checking that PIN."], turnIndex, previous);
+  }
   if (/\b(cut to the chase|short version|bottom line|what should we do)\b/i.test(userText)) {
     return null;
   }

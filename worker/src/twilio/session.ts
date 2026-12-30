@@ -16,6 +16,7 @@ import {
 import type { ChatMessage, LlmToolCall } from "../types";
 import { auditArgs, executeTool, type ToolResult, type ToolRuntime } from "../tools/execute";
 import { holdingLine } from "./ack";
+import { extractPin, verifyPin } from "../tools/pin";
 import {
   isPinFollowOn,
   isPinRequest,
@@ -354,7 +355,11 @@ export class ConversationSession {
     }
     if (this.heldOpener && !this.answerSpoken) this.heldOpener = "";
     const nextAnswer = joinSpeech(this.answerSpoken, delta).trim();
-    const allowed = limitVoiceReply(nextAnswer, this.allowDetail);
+    const holdingWords = this.holdingPrefix.trim()
+      ? this.holdingPrefix.trim().split(/\s+/).filter(Boolean).length
+      : 0;
+    const answerBudget = this.allowDetail ? 80 : Math.min(35, Math.max(8, 40 - holdingWords));
+    const allowed = limitVoiceReply(nextAnswer, this.allowDetail, answerBudget);
     if (allowed !== nextAnswer) {
       this.capReached = true;
       this.abort?.abort("cap");
@@ -483,6 +488,19 @@ export class ConversationSession {
         if (signal.aborted && !this.capReached) return;
 
         if (pendingTools.length > 0 && !this.capReached) {
+          const runtimeBeforeTools = this.hooks.toolRuntime();
+          const mutating = pendingTools.find((tool) => tool.name === "rollback_deployment" || tool.name === "scale_deployment");
+          const pinValue =
+            typeof mutating?.arguments?.pin === "string"
+              ? mutating.arguments.pin
+              : extractPin(this.lastCallerText) ?? "";
+          if (mutating && verifyPin(pinValue, runtimeBeforeTools.pin).ok && !/PIN confirmed/i.test(this.spoken)) {
+            await this.speakAck(
+              mutating.name === "scale_deployment"
+                ? "PIN confirmed, scaling now."
+                : "PIN confirmed, rolling back now.",
+            );
+          }
           this.messages.push({
             role: "assistant",
             content: assistantText,
