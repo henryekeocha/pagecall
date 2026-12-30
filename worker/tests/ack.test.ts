@@ -36,4 +36,14 @@ describe("conversation acknowledgements and handoff intent", () => {
       acknowledgementFor("check health", [{ id: "1", name: "get_cluster_health", arguments: {} }], 0),
     );
   });
+
+  it("does not acknowledge cut-to-the-chase with a logs line", () => {
+    const ack = acknowledgementFor(
+      "Cut to the chase.",
+      [{ id: "1", name: "read_error_logs", arguments: {} }],
+      0,
+    );
+    expect(ack).toMatch(/short version|short answer/i);
+    expect(ack).not.toMatch(/logs/i);
+  });
 });

@@ -1,14 +1,20 @@
 import type { LlmClient } from "../llm/types";
-import { joinSpeech, redactInternalConfig, sanitizeForSpeech, sanitizeSpeechDelta } from "../llm/prompt";
+import {
+  joinSpeech,
+  redactInternalConfig,
+  restoreSentenceSpacing,
+  sanitizeForSpeech,
+  sanitizeSpeechDelta,
+} from "../llm/prompt";
 import type { ChatMessage, LlmToolCall } from "../types";
 import { auditArgs, executeTool, type ToolResult, type ToolRuntime } from "../tools/execute";
-import { acknowledgementFor } from "./ack";
+import { acknowledgementFor, holdingLine } from "./ack";
 import { extractPin, verifyPin } from "../tools/pin";
 import { isMutatingTool } from "../tools/definitions";
 import {
   isPinRequest,
+  looksLikePinAskFragment,
   pinRepeatAllowed,
-  sentenceMayAskForPin,
   splitSpokenSentences,
   stripPinRequests,
 } from "./pin-speech";
@@ -19,7 +25,7 @@ export interface SessionHooks {
   onTranscript: (
     role: "caller" | "agent" | "system",
     text: string,
-    extra?: { interrupted?: boolean; partial?: boolean; clearPartial?: boolean },
+    extra?: { interrupted?: boolean; partial?: boolean; clearPartial?: boolean; replaceLast?: boolean },
   ) => Promise<void> | void;
   onBargeIn: (heard: string) => Promise<void> | void;
   onTool: (event: {
@@ -138,40 +144,30 @@ export class ConversationSession {
     await this.runTurn();
   }
 
+  private normalizeHeard(text: string): string {
+    return restoreSentenceSpacing(text.replace(/\s+/g, " ").trim());
+  }
+
   private async handleInterrupt(utterance: string): Promise<void> {
-    const heard = utterance || this.spoken;
-    const alreadyCommitted =
-      !this.turnActive &&
-      Boolean(this.committedSpeech) &&
-      (this.committedSpeech === heard ||
-        this.committedSpeech.startsWith(heard) ||
-        heard.startsWith(this.committedSpeech));
+    const playbackFinished = !this.turnActive && Boolean(this.committedSpeech || this.lastAgentText);
+    const heard = this.normalizeHeard(utterance || this.spoken || this.committedSpeech);
     this.abortInFlight("barge-in");
     this.heard = heard;
-    if (alreadyCommitted) {
-      await this.hooks.onBargeIn(heard);
+    await this.hooks.onBargeIn(heard);
+    if (!heard) {
       await this.hooks.onTranscript("agent", "", { clearPartial: true });
       return;
     }
-    const interruptedText = heard || this.spoken;
-    if (interruptedText.trim() && interruptedText === this.interruptedHeard) {
-      await this.hooks.onBargeIn(interruptedText);
+    if (heard === this.interruptedHeard) {
       await this.hooks.onTranscript("agent", "", { clearPartial: true });
       return;
     }
-    if (interruptedText.trim()) {
-      this.interruptedHeard = interruptedText;
-      this.messages.push({
-        role: "assistant",
-        content: interruptedText,
-      });
-    }
-    await this.hooks.onBargeIn(interruptedText || heard);
-    if (interruptedText.trim()) {
-      await this.hooks.onTranscript("agent", interruptedText, { interrupted: true });
-    } else {
-      await this.hooks.onTranscript("agent", "", { clearPartial: true });
-    }
+    this.interruptedHeard = heard;
+    this.messages.push({ role: "assistant", content: heard });
+    await this.hooks.onTranscript("agent", heard, {
+      interrupted: true,
+      replaceLast: playbackFinished,
+    });
   }
 
   private async handleDtmf(digit: string): Promise<void> {
@@ -218,7 +214,7 @@ export class ConversationSession {
     this.pinSentence = force ? "" : rest;
     for (const sentence of pending) {
       if (!sentence) continue;
-      if (this.stripPinThisTurn && isPinRequest(sentence)) continue;
+      if (this.stripPinThisTurn && (isPinRequest(sentence) || looksLikePinAskFragment(sentence))) continue;
       this.emitSpeech(sentence);
     }
   }
@@ -230,18 +226,7 @@ export class ConversationSession {
       this.emitSpeech(spoken);
       return;
     }
-    const next = joinSpeech(this.pinSentence, spoken);
-    if (!this.pinSentence && !sentenceMayAskForPin(next) && !/[.!?]\s*$/.test(next)) {
-      this.emitSpeech(spoken);
-      return;
-    }
-    this.pinSentence = next;
-    if (!sentenceMayAskForPin(this.pinSentence) && /[.!?]\s*$/.test(this.pinSentence)) {
-      const ready = this.pinSentence;
-      this.pinSentence = "";
-      this.emitSpeech(ready);
-      return;
-    }
+    this.pinSentence = joinSpeech(this.pinSentence, spoken);
     this.flushPinBuffer(false);
   }
 
@@ -267,6 +252,11 @@ export class ConversationSession {
     let pendingTools: LlmToolCall[] = [];
     let settled = false;
     let acknowledged = false;
+    const holdTimer = setTimeout(() => {
+      if (signal.aborted || this.spoken || acknowledged) return;
+      acknowledged = true;
+      void this.speakAck(holdingLine(this.lastCallerText, this.turnCount, this.lastAck));
+    }, 800);
 
     try {
       for (let hop = 0; hop < 6; hop += 1) {
@@ -304,7 +294,7 @@ export class ConversationSession {
                 : extractPin(this.lastCallerText) ?? "";
             const pinOk = !mutating || verifyPin(pinValue, runtime.pin).ok;
             const ack = pinOk
-              ? acknowledgementFor(this.lastCallerText, pendingTools, this.turnCount)
+              ? acknowledgementFor(this.lastCallerText, pendingTools, this.turnCount, this.lastAck)
               : null;
             if (ack) await this.speakAck(ack);
             acknowledged = true;
@@ -346,15 +336,18 @@ export class ConversationSession {
         }
 
         this.flushPinBuffer(true);
-        let spokenBody = sanitizeForSpeech(this.spoken || assistantText) || assistantText;
-        if (this.stripPinThisTurn) {
-          spokenBody = stripPinRequests(spokenBody);
+        let spokenBody = sanitizeForSpeech(this.spoken);
+        if (!spokenBody && !this.stripPinThisTurn) {
+          spokenBody = sanitizeForSpeech(assistantText) || assistantText;
         }
         if (!spokenBody) {
-          this.hooks.sendRelay(textToken("", true));
-          this.turnCount += 1;
-          settled = true;
-          return;
+          spokenBody = this.stripPinThisTurn
+            ? "The new revision is still the problem. Tell me what you want to check next."
+            : "I am still here.";
+          this.emitSpeech(spokenBody);
+        }
+        if (this.stripPinThisTurn) {
+          spokenBody = stripPinRequests(spokenBody) || spokenBody;
         }
         if (isPinRequest(spokenBody)) this.notePinRequested();
         this.hooks.sendRelay(textToken("", true));
@@ -379,6 +372,7 @@ export class ConversationSession {
       await this.hooks.onTranscript("system", message);
       settled = true;
     } finally {
+      clearTimeout(holdTimer);
       if (!settled && !this.interruptedHeard) {
         await this.hooks.onTranscript("agent", "", { clearPartial: true });
       }

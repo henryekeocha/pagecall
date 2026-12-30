@@ -94,7 +94,11 @@ export function summarizeHealth(health: Omit<ClusterHealth, "summary">): string 
     crashing.length === 1 ? "1 pod is failing" : `${crashing.length} pods are failing`;
   const serving = health.servingReplicas ?? health.readyReplicas;
   if (serving > health.readyReplicas) {
-    return `${health.deployment} is rolling out revision ${health.revision}. ${serving} older pod${serving === 1 ? " is" : "s are"} still serving. The new revision has ${failing} to start, with ${restartTotal} ${restartWord}. Active image ${health.image}.`;
+    const failingStart =
+      crashing.length === 1
+        ? "1 pod is failing to start"
+        : `${crashing.length} pods are failing to start`;
+    return `${health.deployment} is rolling out revision ${health.revision}. ${serving} older pod${serving === 1 ? " is" : "s are"} still serving. On the new revision, ${failingStart}, with ${restartTotal} ${restartWord}. Active image ${health.image}.`;
   }
   return `${health.deployment} is unhealthy. ${health.readyReplicas} of ${health.desiredReplicas} current replicas are ready. ${failing}, with ${restartTotal} ${restartWord} total. Active revision ${health.revision} is running image ${health.image}.`;
 }

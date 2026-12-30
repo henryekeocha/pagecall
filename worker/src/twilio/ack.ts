@@ -72,19 +72,52 @@ export function shouldAcknowledge(userText: string, tools: LlmToolCall[]): boole
   return tools.some((tool) => ACTION_TOOLS.has(tool.name));
 }
 
+function pickAck(options: string[], turnIndex: number, previous?: string | null): string {
+  const ordered = options.filter((line) => line !== previous);
+  const pool = ordered.length > 0 ? ordered : options;
+  return pool[turnIndex % pool.length] ?? pool[0] ?? "Okay.";
+}
+
+export function holdingLine(userText: string, turnIndex = 0, previous?: string | null): string {
+  if (/\b(cut to the chase|short version|bottom line|what should we do)\b/i.test(userText)) {
+    return pickAck(["Here's the short version.", "The short answer is coming now."], turnIndex, previous);
+  }
+  if (/\b(logs?|error)\b/i.test(userText)) {
+    return pickAck(["I'll check the logs.", "Looking at the logs now."], turnIndex, previous);
+  }
+  if (/\b(deploy|revision|rollout)\b/i.test(userText)) {
+    return pickAck(["I'll check the recent deploys.", "Looking at the rollout history."], turnIndex, previous);
+  }
+  if (/\b(everything|what do you know|full picture)\b/i.test(userText)) {
+    return pickAck(["I'll pull the incident details together.", "Give me a moment to gather that."], turnIndex, previous);
+  }
+  return pickAck(ACKS, turnIndex, previous);
+}
+
 export function acknowledgementFor(
   userText: string,
   tools: LlmToolCall[],
   turnIndex = 0,
+  previous?: string | null,
 ): string | null {
   if (!shouldAcknowledge(userText, tools)) return null;
   const names = new Set(tools.map((tool) => tool.name));
   if (names.has("rollback_deployment")) return "Okay, rolling that back now.";
   if (names.has("scale_deployment")) return "Okay, scaling that now.";
-  if (names.has("read_error_logs")) return turnIndex % 2 === 0 ? "I'll check the logs." : "Looking at the logs now.";
-  if (names.has("inspect_recent_deploys")) return "I'll check the recent deploys.";
-  if (names.has("get_cluster_health")) return ACKS[turnIndex % ACKS.length] ?? ACKS[0];
-  return ACKS[turnIndex % ACKS.length] ?? ACKS[0];
+  if (/\b(cut to the chase|short version|bottom line|what should we do)\b/i.test(userText)) {
+    return holdingLine(userText, turnIndex, previous);
+  }
+  if (/\blogs?\b/i.test(userText) || names.has("read_error_logs") && /\b(log|error|sure|only problem)\b/i.test(userText)) {
+    return holdingLine(userText, turnIndex, previous);
+  }
+  if (/\b(deploy|revision|rollout)\b/i.test(userText)) {
+    return holdingLine("recent deploys", turnIndex, previous);
+  }
+  if (names.has("read_error_logs") && !/\b(health|status|going on|deploy)\b/i.test(userText)) {
+    return holdingLine("logs", turnIndex, previous);
+  }
+  if (names.has("inspect_recent_deploys")) return holdingLine("recent deploys", turnIndex, previous);
+  return holdingLine(userText, turnIndex, previous);
 }
 
 export const HANDOFF_SPOKEN =

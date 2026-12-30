@@ -478,15 +478,17 @@ export default function App() {
             <h2 className="mb-2 text-sm font-semibold uppercase tracking-[0.18em] text-[var(--muted)]">
               Safety Guardrail
             </h2>
-            <div className="rounded-xl border border-amber-400/30 bg-amber-500/10 p-3 text-center">
-              <div className="text-xs uppercase tracking-[0.2em] text-amber-200">Verbal confirmation PIN</div>
-              <div className="mono mt-1 text-3xl font-semibold tracking-[0.28em] text-amber-300">
-                {snapshot?.pin ?? "----"}
+            {!compactViewport && (
+              <div className="rounded-xl border border-amber-400/30 bg-amber-500/10 p-3 text-center">
+                <div className="text-xs uppercase tracking-[0.2em] text-amber-200">Verbal confirmation PIN</div>
+                <div className="mono mt-1 text-3xl font-semibold tracking-[0.28em] text-amber-300">
+                  {snapshot?.pin ?? "----"}
+                </div>
+                <p className="mt-1 text-xs text-[var(--muted)]">
+                  Rollback and scale stay blocked until the caller reads this PIN back.
+                </p>
               </div>
-              <p className="mt-1 text-xs text-[var(--muted)]">
-                Rollback and scale stay blocked until the caller reads this PIN back.
-              </p>
-            </div>
+            )}
             <div className="guardrail-pane scroll-pane mt-3 space-y-2">
               {(snapshot?.guardrails ?? []).length === 0 && (
                 <p className="text-sm text-[var(--muted)]">No mutating actions attempted yet.</p>

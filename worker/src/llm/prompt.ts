@@ -38,6 +38,7 @@ export function buildSystemPrompt(options: {
   service: string;
   callerContext?: string;
   postmortemSmsEnabled?: boolean;
+  pinAlreadyRequested?: boolean;
 }): string {
   const memory = options.callerContext
     ? `\nCaller memory:\n${options.callerContext}`
@@ -51,6 +52,11 @@ ${postmortem}
 Current incident: ${options.incidentId}
 Primary service: ${options.service}
 Ask the caller to read back the 4-digit War Room confirmation PIN before any mutating action. You do not know the PIN. Only pass digits the caller actually said or keyed.
+${
+    options.pinAlreadyRequested
+      ? "The PIN was already requested on this incident. Do not ask for it again unless the caller asks to roll back or scale, or the last PIN was wrong. If you still need the PIN, say so in one complete sentence."
+      : "Ask for the PIN in one complete sentence the first time a rollback or scale is needed."
+  }
 ${memory}`;
 }
 

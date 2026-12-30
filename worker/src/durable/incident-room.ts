@@ -44,6 +44,7 @@ export class IncidentRoom extends DurableObject<Env> {
   private session: ConversationSession | null = null;
   private callSocket: WebSocket | null = null;
   private clusterRefresh: Promise<void> | null = null;
+  private clusterRefreshSeq = 0;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -218,6 +219,7 @@ export class IncidentRoom extends DurableObject<Env> {
     this.setMeta("status", "recovered");
     if (!this.meta("recoveredAt")) this.setMeta("recoveredAt", String(Date.now()));
     await this.addTranscript("system", reason);
+    await this.refreshCluster(true);
     await this.persistCallerOutcome("recovered");
     this.broadcast({ type: "status", payload: await this.getSnapshot() });
   }
@@ -288,15 +290,17 @@ export class IncidentRoom extends DurableObject<Env> {
     this.ctx.waitUntil(this.refreshCluster());
   }
 
-  private async refreshCluster(): Promise<void> {
-    if (this.clusterRefresh) return this.clusterRefresh;
-    this.clusterRefresh = this.refreshClusterOnce().finally(() => {
-      this.clusterRefresh = null;
+  private async refreshCluster(forceNew = false): Promise<void> {
+    if (this.clusterRefresh && !forceNew) return this.clusterRefresh;
+    if (forceNew && this.clusterRefresh) await this.clusterRefresh;
+    const seq = ++this.clusterRefreshSeq;
+    this.clusterRefresh = this.refreshClusterOnce(seq).finally(() => {
+      if (this.clusterRefreshSeq === seq) this.clusterRefresh = null;
     });
     return this.clusterRefresh;
   }
 
-  private async refreshClusterOnce(): Promise<void> {
+  private async refreshClusterOnce(seq: number): Promise<void> {
     const config = this.config();
     try {
       const client = await createClusterClient(this.env, config);
@@ -304,6 +308,7 @@ export class IncidentRoom extends DurableObject<Env> {
         client.getHealth(config.k8sDeployment),
         client.inspectDeploys(config.k8sDeployment),
       ]);
+      if (seq !== this.clusterRefreshSeq) return;
       this.setMeta("clusterCache", JSON.stringify(cluster));
       this.setMeta("deployCache", JSON.stringify(deploys));
       this.setMeta("clusterFetchedAt", String(Date.now()));
@@ -322,6 +327,7 @@ export class IncidentRoom extends DurableObject<Env> {
       }
       this.broadcast({ type: "cluster", payload: await this.getSnapshot() });
     } catch (error) {
+      if (seq !== this.clusterRefreshSeq) return;
       const summary = friendlyK8sError(error);
       const previous = this.readStoredCluster();
       if (previous) {
@@ -331,6 +337,7 @@ export class IncidentRoom extends DurableObject<Env> {
         health.summary = summary;
         this.setMeta("clusterCache", JSON.stringify(health));
       }
+      if (seq !== this.clusterRefreshSeq) return;
       this.setMeta("clusterError", summary);
       this.setMeta("clusterFetchedAt", String(Date.now()));
       this.broadcast({ type: "cluster", payload: await this.getSnapshot() });
@@ -462,7 +469,7 @@ export class IncidentRoom extends DurableObject<Env> {
         if (role === "caller") this.setMeta("lastCallerText", text);
         if (role === "agent" && !extra?.partial) this.setMeta("lastAgentText", text);
         if (role === "agent" && isPinRequest(text)) this.setMeta("pinRequested", "true");
-        await this.addTranscript(role, text, extra?.interrupted);
+        await this.addTranscript(role, text, extra?.interrupted, extra?.replaceLast);
       },
       onBargeIn: async (heard) => {
         this.broadcast({ type: "barge_in", payload: { heard, ts: Date.now() } });
@@ -486,7 +493,7 @@ export class IncidentRoom extends DurableObject<Env> {
         );
         if (event.name === "rollback_deployment" && event.ok) {
           this.setMeta("status", "mitigating");
-          await this.refreshCluster();
+          await this.refreshCluster(true);
           const health = this.readStoredCluster();
           if (health?.healthy) {
             this.setMeta("status", "recovered");
@@ -588,6 +595,7 @@ export class IncidentRoom extends DurableObject<Env> {
             .map((turn) => turn.text)
             .join(" "),
           postmortemSmsEnabled: this.config().postmortemSmsEnabled,
+          pinAlreadyRequested: this.meta("pinRequested") === "true",
         }),
       pinAlreadyRequested: () => this.meta("pinRequested") === "true",
       markPinRequested: () => this.setMeta("pinRequested", "true"),
@@ -664,6 +672,7 @@ export class IncidentRoom extends DurableObject<Env> {
     role: TranscriptTurn["role"],
     text: string,
     interrupted = false,
+    replaceLast = false,
   ): Promise<void> {
     const last = this.ctx.storage.sql
       .exec<{
@@ -674,17 +683,22 @@ export class IncidentRoom extends DurableObject<Env> {
         interrupted: number;
       }>("SELECT id, ts, role, text, interrupted FROM transcripts ORDER BY ts DESC LIMIT 1")
       .toArray()[0];
-    if (last && last.role === role && last.text === text) {
-      if (interrupted && !last.interrupted) {
-        this.ctx.storage.sql.exec("UPDATE transcripts SET interrupted = 1 WHERE id = ?", last.id);
+    if (last && last.role === role && (last.text === text || (replaceLast && role === "agent"))) {
+      if (interrupted || last.text !== text) {
+        this.ctx.storage.sql.exec(
+          "UPDATE transcripts SET text = ?, interrupted = ? WHERE id = ?",
+          text,
+          interrupted || last.interrupted ? 1 : 0,
+          last.id,
+        );
         this.broadcast({
           type: "transcript",
           payload: {
             id: last.id,
             ts: last.ts,
             role: last.role,
-            text: last.text,
-            interrupted: true,
+            text,
+            interrupted: Boolean(interrupted || last.interrupted),
           } satisfies TranscriptTurn,
         });
       }

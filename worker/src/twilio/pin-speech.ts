@@ -4,7 +4,7 @@ const PIN_ASK =
   /\b(?:(?:please\s+)?(?:read|say|tell|repeat|give|confirm)\b[\s\S]{0,48}\b(?:pin|(?:4|four)[- ]digits?)|(?:what(?:'s| is)|need|require)\b[\s\S]{0,24}\b(?:pin|(?:4|four)[- ]digit)|(?:4|four)[- ]digit(?:\s+\w+){0,4}\s+pin)\b/i;
 
 const MUTATE_REQUEST =
-  /\b(roll\s*backs?|rollback|revert|undo (?:the )?(?:rollout|deploy|release)|scale(?:\s+\w+){0,4}\s+(?:to|up|down)|scale (?:the )?(?:deployment|service|replicas))\b/i;
+  /\b(roll(?:\s+it|\s+that|\s+this)?\s*back|rollback|revert|undo (?:the )?(?:rollout|deploy|release)|scale(?:\s+\w+){0,4}\s+(?:to|up|down)|scale (?:the )?(?:deployment|service|replicas))\b/i;
 
 export function isPinRequest(text: string | null | undefined): boolean {
   if (!text) return false;
@@ -53,6 +53,9 @@ export function stripPinRequests(text: string): string {
   return kept.join("").replace(/\s+/g, " ").trim();
 }
 
-export function sentenceMayAskForPin(text: string): boolean {
-  return /\b(pin|(?:4|four)[- ]digit|read back)\b/i.test(text);
+export function looksLikePinAskFragment(text: string): boolean {
+  return (
+    isPinRequest(text) ||
+    /\b(pin|(?:4|four)[- ]digit|read me|read back|need the|waiting on the)\b/i.test(text)
+  );
 }

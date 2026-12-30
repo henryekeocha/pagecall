@@ -17,6 +17,7 @@ describe("PIN speech guard", () => {
 
   it("allows another PIN request only after a mutate ask or a wrong PIN", () => {
     expect(callerAskedToMutate("Please roll back checkout-api.")).toBe(true);
+    expect(callerAskedToMutate("Roll it back.")).toBe(true);
     expect(callerGaveWrongPin("The confirmation PIN is 0000", "4821")).toBe(true);
     expect(
       pinRepeatAllowed({ callerText: "What is the replica count?", expectedPin: "4821" }),

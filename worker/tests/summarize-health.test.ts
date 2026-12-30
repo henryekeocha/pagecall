@@ -51,7 +51,8 @@ describe("cluster health summaries", () => {
       revision: "17",
     });
     expect(summary).toContain("2 older pods are still serving");
-    expect(summary).toContain("failing to start");
+    expect(summary).toContain("1 pod is failing to start");
+    expect(summary).not.toContain("has 1 pod is failing");
     expect(summary).not.toContain("0 of 3 current replicas are ready");
   });
 

@@ -230,7 +230,9 @@ describe("ConversationRelay protocol", () => {
       utteranceUntilInterrupt: "Checkout API is healthy.",
       durationUntilInterruptMs: 120,
     });
-    expect(transcripts.filter((turn) => turn.interrupted)).toHaveLength(0);
+    const interrupted = transcripts.filter((turn) => turn.interrupted);
+    expect(interrupted).toHaveLength(1);
+    expect(interrupted[0]?.text).toBe("Checkout API is healthy.");
   });
 
   it("aborts an in-flight LLM stream on barge-in and records what the caller heard", async () => {
@@ -258,8 +260,8 @@ describe("ConversationRelay protocol", () => {
     await turn;
 
     expect(llm.aborted || llm.tokensYielded < 4).toBe(true);
-    expect(session.heardText).toBe("Checkout ");
-    expect(bargeIns).toEqual(["Checkout "]);
+    expect(session.heardText).toBe("Checkout");
+    expect(bargeIns).toEqual(["Checkout"]);
     const lastTokens = sent.filter((item) => (item as { last?: boolean }).last === true);
     expect(lastTokens.length).toBe(0);
   });
@@ -345,6 +347,87 @@ describe("ConversationRelay protocol", () => {
     expect(transcripts.at(-1)).toMatchObject({ text: "Checkout API is healthy." });
     expect(transcripts.at(-1)?.partial).toBeFalsy();
     expect(transcripts.filter((turn) => turn.partial).length).toBeGreaterThan(0);
+  });
+
+  it("does not speak a partial PIN sentence after the PIN was already requested", async () => {
+    class RepeatPin implements LlmClient {
+      readonly provider = "anthropic" as const;
+      hop = 0;
+      async *stream(_request: LlmStreamRequest): AsyncIterable<LlmStreamEvent> {
+        this.hop += 1;
+        if (this.hop === 1) {
+          yield { type: "token", token: "Please read back the 4-digit confirmation PIN." };
+        } else {
+          yield { type: "token", token: "Checkout API is still failing. " };
+          yield { type: "token", token: "I'm still waiting on the " };
+          yield { type: "token", token: "PIN." };
+        }
+        yield { type: "done" };
+      }
+    }
+    const sent: unknown[] = [];
+    const transcripts: string[] = [];
+    const session = new ConversationSession(new RepeatPin(), {
+      ...hooks(sent),
+      onTranscript: (role, text, extra) => {
+        if (role === "agent" && text && !extra?.partial) transcripts.push(text);
+      },
+    });
+    await session.handle({ type: "setup", callSid: "SIM", from: "+15555550100" });
+    await session.handle({ type: "prompt", voicePrompt: "What is going on?", last: true });
+    sent.length = 0;
+    await session.handle({ type: "prompt", voicePrompt: "Yeah, that makes sense.", last: true });
+    expect(spokenRelayText(sent)).toBe("Checkout API is still failing. ");
+    expect(spokenRelayText(sent)).not.toMatch(/waiting on the/i);
+    expect(transcripts.at(-1)).toBe("Checkout API is still failing.");
+  });
+
+  it("asks for the PIN when the caller says roll it back", async () => {
+    class AskPin implements LlmClient {
+      readonly provider = "anthropic" as const;
+      hop = 0;
+      async *stream(_request: LlmStreamRequest): AsyncIterable<LlmStreamEvent> {
+        this.hop += 1;
+        if (this.hop === 1) {
+          yield { type: "token", token: "Please read back the 4-digit confirmation PIN." };
+        } else {
+          yield { type: "token", token: "Please read back the 4-digit confirmation PIN." };
+        }
+        yield { type: "done" };
+      }
+    }
+    const sent: unknown[] = [];
+    const session = new ConversationSession(new AskPin(), hooks(sent));
+    await session.handle({ type: "setup", callSid: "SIM", from: "+15555550100" });
+    await session.handle({ type: "prompt", voicePrompt: "What should we do?", last: true });
+    sent.length = 0;
+    await session.handle({ type: "prompt", voicePrompt: "Roll it back.", last: true });
+    expect(spokenRelayText(sent)).toMatch(/PIN/);
+  });
+
+  it("marks a playback interrupt on the existing reply and restores spacing", async () => {
+    const transcripts: Array<{ text: string; interrupted?: boolean; partial?: boolean }> = [];
+    const sent: unknown[] = [];
+    const session = new ConversationSession(
+      new ScriptedSpeechClient(["I'll check the logs. One new pod is crash looping. It fails at startup."]),
+      {
+        ...hooks(sent),
+        onTranscript: (role, text, extra) => {
+          if (role === "agent") transcripts.push({ text, interrupted: extra?.interrupted, partial: extra?.partial });
+        },
+      },
+    );
+    await session.handle({ type: "prompt", voicePrompt: "What is going on?", last: true });
+    await session.handle({
+      type: "interrupt",
+      utteranceUntilInterrupt: "One new pod is crash looping.It fails at startup.",
+      durationUntilInterruptMs: 900,
+    });
+    const finals = transcripts.filter((turn) => turn.text && !turn.partial);
+    expect(finals.at(-1)).toMatchObject({
+      text: "One new pod is crash looping. It fails at startup.",
+      interrupted: true,
+    });
   });
 
   it("asks for the PIN on the first request, then strips later unsolicited PIN requests without dropping other speech", async () => {
