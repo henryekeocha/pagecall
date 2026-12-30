@@ -220,6 +220,7 @@ export class IncidentRoom extends DurableObject<Env> {
     if (!this.meta("recoveredAt")) this.setMeta("recoveredAt", String(Date.now()));
     await this.addTranscript("system", reason);
     await this.refreshCluster(true);
+    await this.refreshUntilSettled();
     await this.persistCallerOutcome("recovered");
     this.broadcast({ type: "status", payload: await this.getSnapshot() });
   }
@@ -288,6 +289,15 @@ export class IncidentRoom extends DurableObject<Env> {
     const fetchedAt = numberOrNull(this.meta("clusterFetchedAt")) ?? 0;
     if (!force && Date.now() - fetchedAt < CLUSTER_CACHE_MS) return;
     this.ctx.waitUntil(this.refreshCluster());
+  }
+
+  private async refreshUntilSettled(): Promise<void> {
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const health = this.readStoredCluster();
+      if (health?.healthy && (health.terminatingPods ?? 0) === 0) return;
+      await new Promise((resolve) => setTimeout(resolve, 700));
+      await this.refreshCluster(true);
+    }
   }
 
   private async refreshCluster(forceNew = false): Promise<void> {
@@ -494,6 +504,7 @@ export class IncidentRoom extends DurableObject<Env> {
         if (event.name === "rollback_deployment" && event.ok) {
           this.setMeta("status", "mitigating");
           await this.refreshCluster(true);
+          await this.refreshUntilSettled();
           const health = this.readStoredCluster();
           if (health?.healthy) {
             this.setMeta("status", "recovered");

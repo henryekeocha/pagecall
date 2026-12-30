@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   acknowledgementFor,
+  holdingLine,
   callerAskedForHuman,
   isAmbiguousHandoff,
   isClosingRemark,
@@ -43,7 +44,15 @@ describe("conversation acknowledgements and handoff intent", () => {
       [{ id: "1", name: "read_error_logs", arguments: {} }],
       0,
     );
-    expect(ack).toMatch(/short version|short answer/i);
-    expect(ack).not.toMatch(/logs/i);
+    expect(ack).toBeNull();
+  });
+
+  it("does not treat a postmortem request as a logs check", () => {
+    expect(holdingLine("Please log the postmortem.")).toBeNull();
+    expect(
+      acknowledgementFor("Please log the postmortem.", [{ id: "1", name: "read_error_logs", arguments: {} }], 0),
+    ).toBeNull();
+    expect(holdingLine("Roll it back.")).toBeNull();
+    expect(holdingLine("Yeah, that makes sense.")).toBeNull();
   });
 });

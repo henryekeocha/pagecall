@@ -61,6 +61,16 @@ describe("cluster health summaries", () => {
     expect(summarizeHealth(unhealthy(3))).toContain("3 pods are failing");
   });
 
+  it("does not mention shutting down pods after they are gone", () => {
+    const summary = summarizeHealth({
+      ...unhealthy(0),
+      healthy: true,
+      readyReplicas: 3,
+      terminatingPods: 0,
+    });
+    expect(summary).not.toMatch(/shutting down/);
+  });
+
   it("does not treat terminating leftover pods as current failures", () => {
     const replicaSet: K8sReplicaSet = {
       metadata: {

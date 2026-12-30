@@ -148,9 +148,22 @@ export class ConversationSession {
     return restoreSentenceSpacing(text.replace(/\s+/g, " ").trim());
   }
 
+  private heardWithSpokenLead(heard: string): string {
+    const spoken = this.normalizeHeard(this.spoken || this.committedSpeech || this.lastAgentText);
+    if (!spoken) return heard;
+    if (!heard) return spoken;
+    if (spoken === heard || spoken.startsWith(heard)) return spoken.startsWith(heard) ? heard : spoken;
+    const index = spoken.toLowerCase().indexOf(heard.toLowerCase());
+    if (index > 0) return spoken.slice(0, index + heard.length).trim();
+    if (heard.toLowerCase().includes(spoken.toLowerCase())) return spoken;
+    return heard;
+  }
+
   private async handleInterrupt(utterance: string): Promise<void> {
     const playbackFinished = !this.turnActive && Boolean(this.committedSpeech || this.lastAgentText);
-    const heard = this.normalizeHeard(utterance || this.spoken || this.committedSpeech);
+    const heard = this.heardWithSpokenLead(
+      this.normalizeHeard(utterance || this.spoken || this.committedSpeech),
+    );
     this.abortInFlight("barge-in");
     this.heard = heard;
     await this.hooks.onBargeIn(heard);
@@ -254,9 +267,11 @@ export class ConversationSession {
     let acknowledged = false;
     const holdTimer = setTimeout(() => {
       if (signal.aborted || this.spoken || acknowledged) return;
+      const line = holdingLine(this.lastCallerText, this.turnCount, this.lastAck);
+      if (!line) return;
       acknowledged = true;
-      void this.speakAck(holdingLine(this.lastCallerText, this.turnCount, this.lastAck));
-    }, 800);
+      void this.speakAck(line);
+    }, 1800);
 
     try {
       for (let hop = 0; hop < 6; hop += 1) {

@@ -8,13 +8,6 @@ const ACTION_TOOLS = new Set([
   "scale_deployment",
 ]);
 
-const ACKS = [
-  "Okay, I'll check that now.",
-  "Got it, looking now.",
-  "On it.",
-  "Alright, give me a second.",
-];
-
 export function isClosingRemark(text: string | null | undefined): boolean {
   if (!text) return false;
   const cleaned = text
@@ -78,11 +71,14 @@ function pickAck(options: string[], turnIndex: number, previous?: string | null)
   return pool[turnIndex % pool.length] ?? pool[0] ?? "Okay.";
 }
 
-export function holdingLine(userText: string, turnIndex = 0, previous?: string | null): string {
+export function holdingLine(userText: string, turnIndex = 0, previous?: string | null): string | null {
+  if (isClosingRemark(userText)) return null;
+  if (/\b(postmortem|escalat|get someone|hand off|handoff)\b/i.test(userText)) return null;
+  if (/\b(roll(?:\s+it|\s+that|\s+this)?\s*back|rollback)\b/i.test(userText)) return null;
   if (/\b(cut to the chase|short version|bottom line|what should we do)\b/i.test(userText)) {
-    return pickAck(["Here's the short version.", "The short answer is coming now."], turnIndex, previous);
+    return pickAck(["Let me put that plainly.", "Here's the short version."], turnIndex, previous);
   }
-  if (/\b(logs?|error)\b/i.test(userText)) {
+  if (/\b(error logs?|check the logs|look at the logs|logs)\b/i.test(userText) && !/\bpostmortem\b/i.test(userText)) {
     return pickAck(["I'll check the logs.", "Looking at the logs now."], turnIndex, previous);
   }
   if (/\b(deploy|revision|rollout)\b/i.test(userText)) {
@@ -91,7 +87,10 @@ export function holdingLine(userText: string, turnIndex = 0, previous?: string |
   if (/\b(everything|what do you know|full picture)\b/i.test(userText)) {
     return pickAck(["I'll pull the incident details together.", "Give me a moment to gather that."], turnIndex, previous);
   }
-  return pickAck(ACKS, turnIndex, previous);
+  if (/\b(health|status|going on|recheck)\b/i.test(userText)) {
+    return pickAck(["I'll check health.", "Looking at the service now."], turnIndex, previous);
+  }
+  return null;
 }
 
 export function acknowledgementFor(
@@ -104,20 +103,16 @@ export function acknowledgementFor(
   const names = new Set(tools.map((tool) => tool.name));
   if (names.has("rollback_deployment")) return "Okay, rolling that back now.";
   if (names.has("scale_deployment")) return "Okay, scaling that now.";
-  if (/\b(cut to the chase|short version|bottom line|what should we do)\b/i.test(userText)) {
-    return holdingLine(userText, turnIndex, previous);
+  if (names.has("read_error_logs") && /\b(logs?|errors?)\b/i.test(userText) && !/\bpostmortem\b/i.test(userText)) {
+    return holdingLine("check the logs", turnIndex, previous);
   }
-  if (/\blogs?\b/i.test(userText) || names.has("read_error_logs") && /\b(log|error|sure|only problem)\b/i.test(userText)) {
-    return holdingLine(userText, turnIndex, previous);
-  }
-  if (/\b(deploy|revision|rollout)\b/i.test(userText)) {
+  if (names.has("inspect_recent_deploys") && /\b(deploy|revision|rollout|everything)\b/i.test(userText)) {
     return holdingLine("recent deploys", turnIndex, previous);
   }
-  if (names.has("read_error_logs") && !/\b(health|status|going on|deploy)\b/i.test(userText)) {
-    return holdingLine("logs", turnIndex, previous);
+  if (names.has("get_cluster_health") && /\b(health|status|going on|recheck|checkout)\b/i.test(userText)) {
+    return holdingLine("check health", turnIndex, previous);
   }
-  if (names.has("inspect_recent_deploys")) return holdingLine("recent deploys", turnIndex, previous);
-  return holdingLine(userText, turnIndex, previous);
+  return null;
 }
 
 export const HANDOFF_SPOKEN =

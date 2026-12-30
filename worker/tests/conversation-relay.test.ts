@@ -425,7 +425,7 @@ describe("ConversationRelay protocol", () => {
     });
     const finals = transcripts.filter((turn) => turn.text && !turn.partial);
     expect(finals.at(-1)).toMatchObject({
-      text: "One new pod is crash looping. It fails at startup.",
+      text: "I'll check the logs. One new pod is crash looping. It fails at startup.",
       interrupted: true,
     });
   });
