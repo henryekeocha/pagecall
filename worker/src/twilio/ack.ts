@@ -88,7 +88,7 @@ export function holdingLine(userText: string, turnIndex = 0, previous?: string |
     return pickAck(["I'll pull the incident details together.", "Give me a moment to gather that."], turnIndex, previous);
   }
   if (/\b(health|status|going on|recheck)\b/i.test(userText)) {
-    return pickAck(["I'll check health.", "Looking at the service now."], turnIndex, previous);
+    return pickAck(["I'll check the service.", "Looking at the service now."], turnIndex, previous);
   }
   return null;
 }

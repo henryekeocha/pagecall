@@ -430,6 +430,63 @@ describe("ConversationRelay protocol", () => {
     });
   });
 
+  it("replaces the completed assistant history on a playback interrupt", async () => {
+    const seen: string[][] = [];
+    class CaptureClient implements LlmClient {
+      readonly provider = "demo" as const;
+      async *stream(request: LlmStreamRequest): AsyncIterable<LlmStreamEvent> {
+        seen.push(request.messages.filter((message) => message.role === "assistant").map((message) => message.content));
+        yield { type: "token", token: "The logs show one failing pod." };
+        yield { type: "done" };
+      }
+    }
+    const sent: unknown[] = [];
+    const session = new ConversationSession(new CaptureClient(), hooks(sent));
+    await session.handle({ type: "setup", callSid: "SIM", from: "+15555550100" });
+    await session.handle({ type: "prompt", voicePrompt: "What is going on?", last: true });
+    await session.handle({
+      type: "interrupt",
+      utteranceUntilInterrupt: "The logs show one failing pod.",
+      durationUntilInterruptMs: 400,
+    });
+    await session.handle({ type: "prompt", voicePrompt: "Check the error logs.", last: true });
+    const lastAssistants = seen.at(-1) ?? [];
+    expect(lastAssistants.filter((text) => /failing pod/.test(text))).toHaveLength(1);
+  });
+
+  it("does not start a reply until setup finishes", async () => {
+    let releaseSetup: (() => void) | undefined;
+    const setupGate = new Promise<void>((resolve) => {
+      releaseSetup = resolve;
+    });
+    const order: string[] = [];
+    const sent: unknown[] = [];
+    const session = new ConversationSession(new ScriptedSpeechClient(["Checkout API is healthy."]), {
+      ...hooks(sent),
+      onSetup: async () => {
+        order.push("setup-start");
+        await setupGate;
+        order.push("setup-done");
+      },
+      onTranscript: (role, text) => {
+        if (role === "caller") order.push(`caller:${text}`);
+      },
+    });
+    const setup = session.handle({ type: "setup", callSid: "SIM", from: "+15555550100" });
+    const prompt = session.handle({
+      type: "prompt",
+      voicePrompt: "What's the status of checkout-api?",
+      last: true,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(order).toEqual(["setup-start"]);
+    releaseSetup?.();
+    await setup;
+    await prompt;
+    expect(order).toEqual(["setup-start", "setup-done", "caller:What's the status of checkout-api?"]);
+    expect(spokenRelayText(sent)).toMatch(/Checkout API is healthy/);
+  });
+
   it("asks for the PIN on the first request, then strips later unsolicited PIN requests without dropping other speech", async () => {
     class PinThenStatus implements LlmClient {
       readonly provider = "anthropic" as const;

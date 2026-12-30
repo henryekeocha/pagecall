@@ -5,6 +5,8 @@ import {
   restoreSentenceSpacing,
   sanitizeForSpeech,
   sanitizeSpeechDelta,
+  openingMayBeFiller,
+  stripFillerOpeners,
 } from "../llm/prompt";
 import type { ChatMessage, LlmToolCall } from "../types";
 import { auditArgs, executeTool, type ToolResult, type ToolRuntime } from "../tools/execute";
@@ -59,6 +61,9 @@ export class ConversationSession {
   private stripPinThisTurn = false;
   private pinSentence = "";
   private interruptedHeard = "";
+  private inbound = Promise.resolve();
+  private pendingLead = "";
+  private leadReleased = false;
 
   constructor(
     private readonly llm: LlmClient,
@@ -104,6 +109,16 @@ export class ConversationSession {
   }
 
   async handle(message: RelayInbound): Promise<void> {
+    if (message.type === "interrupt") {
+      await this.handleNow(message);
+      return;
+    }
+    const run = this.inbound.then(() => this.handleNow(message));
+    this.inbound = run.catch(() => undefined);
+    await run;
+  }
+
+  private async handleNow(message: RelayInbound): Promise<void> {
     switch (message.type) {
       case "setup":
         await this.hooks.onSetup(message);
@@ -149,7 +164,9 @@ export class ConversationSession {
   }
 
   private heardWithSpokenLead(heard: string): string {
-    const spoken = this.normalizeHeard(this.spoken || this.committedSpeech || this.lastAgentText);
+    const spoken = this.normalizeHeard(
+      this.spoken || this.pendingLead || this.committedSpeech || this.lastAgentText,
+    );
     if (!spoken) return heard;
     if (!heard) return spoken;
     if (spoken === heard || spoken.startsWith(heard)) return spoken.startsWith(heard) ? heard : spoken;
@@ -176,7 +193,12 @@ export class ConversationSession {
       return;
     }
     this.interruptedHeard = heard;
-    this.messages.push({ role: "assistant", content: heard });
+    const last = this.messages.at(-1);
+    if (last?.role === "assistant" && !last.toolCalls) {
+      last.content = heard;
+    } else {
+      this.messages.push({ role: "assistant", content: heard });
+    }
     await this.hooks.onTranscript("agent", heard, {
       interrupted: true,
       replaceLast: playbackFinished,
@@ -236,11 +258,31 @@ export class ConversationSession {
     const spoken = sanitizeSpeechDelta(delta);
     if (!spoken) return;
     if (!this.stripPinThisTurn) {
-      this.emitSpeech(spoken);
+      this.emitLeadOrSpeech(spoken);
       return;
     }
     this.pinSentence = joinSpeech(this.pinSentence, spoken);
     this.flushPinBuffer(false);
+  }
+
+  private emitLeadOrSpeech(delta: string): void {
+    if (this.leadReleased) {
+      this.emitSpeech(delta);
+      return;
+    }
+    this.pendingLead = joinSpeech(this.pendingLead, delta);
+    if (openingMayBeFiller(this.pendingLead)) return;
+    this.releaseLead();
+  }
+
+  private releaseLead(): void {
+    if (this.leadReleased) return;
+    const trailing = /\s$/.test(this.pendingLead) ? " " : "";
+    const cleaned = stripFillerOpeners(this.pendingLead);
+    this.pendingLead = "";
+    if (!cleaned) return;
+    this.leadReleased = true;
+    this.emitSpeech(`${cleaned}${trailing}`);
   }
 
   private async speakAck(text: string): Promise<void> {
@@ -258,6 +300,8 @@ export class ConversationSession {
     this.turnActive = true;
     this.spoken = "";
     this.pinSentence = "";
+    this.pendingLead = "";
+    this.leadReleased = false;
     this.interruptedHeard = "";
     this.stripPinThisTurn = this.shouldStripPinRequests();
     this.lastAck = "";
@@ -351,9 +395,14 @@ export class ConversationSession {
         }
 
         this.flushPinBuffer(true);
-        let spokenBody = sanitizeForSpeech(this.spoken);
+        this.releaseLead();
+        let spokenBody = stripFillerOpeners(sanitizeForSpeech(this.spoken));
         if (!spokenBody && !this.stripPinThisTurn) {
-          spokenBody = sanitizeForSpeech(assistantText) || assistantText;
+          spokenBody = stripFillerOpeners(sanitizeForSpeech(assistantText) || assistantText);
+        }
+        if (spokenBody && spokenBody !== sanitizeForSpeech(this.spoken) && this.spoken) {
+          // Keep the stored transcript aligned with the cleaned reply.
+          spokenBody = stripFillerOpeners(spokenBody);
         }
         if (!spokenBody) {
           spokenBody = this.stripPinThisTurn

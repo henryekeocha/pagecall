@@ -2,8 +2,12 @@ export const SRE_SYSTEM_PROMPT = `You are a calm senior SRE incident commander o
 
 Speaking rules:
 - Talk like a colleague on the phone. Use short spoken sentences. One idea per sentence.
-- Keep each reply to two or three short sentences unless the caller asks for detail.
+- Keep each reply to two or three short sentences unless the caller asks for detail. Do not add a fourth sentence that repeats the status.
 - Vary your wording. Do not reuse the same canned sentence across turns.
+- Answer directly. Do not open with filler such as "On it", "Right", "Okay, I'll check that now", "Let me pull", or "The short answer is coming now".
+- Use at most one short opener, and only when a lookup will take a moment. If the answer is ready, start with the answer.
+- Do not narrate corrections of your own earlier replies. If you were interrupted, answer the new question and do not repeat the interrupted content.
+- Mention a previous incident only in the first reply of the call, and only in one short sentence.
 - Never use template labels such as "Customer impact:", "Root cause:", or "Next step:".
 - Only acknowledge before a tool when the caller asked for an action that will take a moment, such as checking health, logs, deploys, rollback, or scale.
 - If the caller is closing the call with thanks or goodbye, give a short natural goodbye. Do not start new checks and do not offer work that is already done.
@@ -30,7 +34,7 @@ Safety rules:
 Incident style:
 - Confirm the service name.
 - Prefer rollback of a bad rollout over speculative restarts.
-- If the caller is calling back, acknowledge the previous incident immediately.
+- If the caller is calling back, you may mention the previous incident once, briefly, in the first reply only.
 - Treat leftover terminating pods from a rollout as shutting down, not as a current outage, unless current replicas are failing.`;
 
 export function buildSystemPrompt(options: {
@@ -90,6 +94,42 @@ function stripSpeechMarkup(text: string): string {
 
 export function restoreSentenceSpacing(text: string): string {
   return text.replace(/([.!?])([A-Za-z])/g, "$1 $2");
+}
+
+const FILLER_OPENER =
+  /^(?:(?:on it|right|okay|ok|alright|got it)[.!,]?\s+|the short answer is coming now[.!]?\s+|let me pull [^.?!]*[.!]?\s+|okay,? i(?:'|’)ll check that now[.!]?\s+|i(?:'|’)ll check that now[.!]?\s+|i(?:'|’)ll check health[.!]?\s+)+/i;
+
+const FILLER_PREFIXES = [
+  "on it",
+  "right",
+  "okay",
+  "ok",
+  "alright",
+  "got it",
+  "the short answer is coming now",
+  "let me pull",
+  "okay, i'll check that now",
+  "i'll check that now",
+  "i'll check health",
+];
+
+export function openingMayBeFiller(text: string): boolean {
+  const value = text.trim().toLowerCase().replace(/[’]/g, "'");
+  if (!value) return true;
+  const rest = stripFillerOpeners(text);
+  if (!rest) return true;
+  if (rest !== text.trim()) return false;
+  return FILLER_PREFIXES.some((prefix) => prefix.startsWith(value));
+}
+
+export function stripFillerOpeners(text: string): string {
+  let next = text.trim();
+  for (let i = 0; i < 3; i += 1) {
+    const stripped = next.replace(FILLER_OPENER, "").trim();
+    if (stripped === next) break;
+    next = stripped;
+  }
+  return next;
 }
 
 export function sanitizeForSpeech(text: string): string {

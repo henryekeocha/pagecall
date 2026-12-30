@@ -164,7 +164,7 @@ export default function App() {
     });
   }
 
-  async function sendSimPrompt() {
+  async function connectSim() {
     if (!snapshot || snapshot.incidentId === "STANDBY") {
       setNotice("Inject a SEV1 fault before starting the simulator.");
       return;
@@ -173,8 +173,27 @@ export default function App() {
       if (!simRef.current || simRef.current.readyState !== WebSocket.OPEN) {
         await connectSimulator(snapshot.incidentId);
       }
-      simRef.current?.send(
-        JSON.stringify({ type: "prompt", voicePrompt: simText, last: true }),
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : "Simulator failed");
+    }
+  }
+
+  async function sendSimPrompt() {
+    if (!snapshot || snapshot.incidentId === "STANDBY") {
+      setNotice("Inject a SEV1 fault before starting the simulator.");
+      return;
+    }
+    if (!simText.trim()) {
+      setNotice("Type a prompt before sending it.");
+      return;
+    }
+    try {
+      if (!simRef.current || simRef.current.readyState !== WebSocket.OPEN) {
+        setNotice("Connect the simulator before sending a prompt.");
+        return;
+      }
+      simRef.current.send(
+        JSON.stringify({ type: "prompt", voicePrompt: simText.trim(), last: true }),
       );
     } catch (err) {
       setNotice(err instanceof Error ? err.message : "Simulator failed");
@@ -540,10 +559,17 @@ export default function App() {
             <div className="flex flex-wrap gap-2">
               <button
                 type="button"
+                className="rounded-lg border border-[var(--line)] px-3 py-2 text-sm"
+                onClick={() => void connectSim()}
+              >
+                {simOn ? "Connected" : "Connect"}
+              </button>
+              <button
+                type="button"
                 className="rounded-lg bg-cyan-400 px-3 py-2 text-sm font-semibold text-slate-950"
                 onClick={() => void sendSimPrompt()}
               >
-                {simOn ? "Send prompt" : "Connect and send"}
+                Send prompt
               </button>
               <button
                 type="button"

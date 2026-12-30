@@ -5,6 +5,7 @@ import {
   sanitizeForSpeech,
   sanitizeSpeechDelta,
   speakUpperSnakeIdentifiers,
+  stripFillerOpeners,
 } from "../src/llm/prompt";
 import { anthropicTools, openaiTools, toolDefinitions } from "../src/tools/definitions";
 
@@ -50,6 +51,18 @@ describe("speech sanitizer and postmortem prompt", () => {
     expect(prompt).toMatch(/Never use template labels/);
     expect(prompt).toMatch(/Do not apologize for being interrupted/);
     expect(prompt).toMatch(/run the tool in the same turn/);
+  });
+
+  it("strips canned filler openers and keeps the answer", async () => {
+    expect(stripFillerOpeners("On it. Right, the missing setting explains the crash.")).toBe(
+      "the missing setting explains the crash.",
+    );
+    expect(stripFillerOpeners("The short answer is coming now. Roll back to revision 32.")).toBe(
+      "Roll back to revision 32.",
+    );
+    expect(
+      stripFillerOpeners("Okay, I'll check that now. Let me pull the health, recent deploys, and error logs for checkout-api. Revision 33 is failing."),
+    ).toBe("Revision 33 is failing.");
   });
 
   it("keeps the SMS offer when postmortem delivery is enabled", () => {

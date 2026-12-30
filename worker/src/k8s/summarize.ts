@@ -82,7 +82,8 @@ export function summarizeHealth(health: Omit<ClusterHealth, "summary">): string 
       (health.terminatingPods ?? 0) > 0
         ? ` ${health.terminatingPods} older pod${health.terminatingPods === 1 ? " is" : "s are"} still shutting down.`
         : "";
-    return `${health.deployment} is healthy in ${health.namespace}. ${health.readyReplicas} of ${health.desiredReplicas} replicas are ready on revision ${health.revision}.${leftover}`;
+    const replicaWord = health.readyReplicas === 1 ? "replica is" : "replicas are";
+    return `${health.deployment} is healthy in ${health.namespace}. All ${health.readyReplicas} ${replicaWord} ready on revision ${health.revision}.${leftover}`;
   }
   const currentPods = health.pods.filter((pod) => !pod.terminating);
   const crashing = currentPods.filter(

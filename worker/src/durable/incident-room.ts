@@ -601,10 +601,13 @@ export class IncidentRoom extends DurableObject<Env> {
         buildSystemPrompt({
           incidentId: this.meta("incidentId") ?? "unknown",
           service: this.meta("service") ?? this.config().k8sDeployment,
-          callerContext: this.readTranscripts()
-            .filter((turn) => turn.role === "system")
-            .map((turn) => turn.text)
-            .join(" "),
+          callerContext:
+            this.readTranscripts().filter((turn) => turn.role === "caller").length <= 1
+              ? this.readTranscripts()
+                  .filter((turn) => turn.role === "system")
+                  .map((turn) => turn.text)
+                  .join(" ")
+              : "Previous incident context was already given at the start of this call. Do not mention it again.",
           postmortemSmsEnabled: this.config().postmortemSmsEnabled,
           pinAlreadyRequested: this.meta("pinRequested") === "true",
         }),

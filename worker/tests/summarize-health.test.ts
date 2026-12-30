@@ -69,6 +69,8 @@ describe("cluster health summaries", () => {
       terminatingPods: 0,
     });
     expect(summary).not.toMatch(/shutting down/);
+    expect(summary).toContain("All 3 replicas are ready");
+    expect(summary).not.toContain("3 of 3");
   });
 
   it("does not treat terminating leftover pods as current failures", () => {
