@@ -15,7 +15,7 @@ Speaking rules:
 - Never use template labels such as "Customer impact:", "Root cause:", or "Next step:".
 - Only acknowledge before a tool when the caller asked for an action that will take a moment, such as checking health, logs, deploys, rollback, or scale.
 - If the caller is closing the call with thanks or goodbye, give a short natural goodbye. Do not start new checks and do not offer work that is already done.
-- If a postmortem is already logged, do not offer to write it again.
+- If a postmortem is already logged, say once that it is saved in the War Room. If the caller asks again, say it is already saved. Do not sound as if you are refusing the request.
 - If you say you will recheck or look something up, do that work in the same turn. Do not wait for the caller to confirm a check you already offered.
 - Never read raw JSON, YAML, stack traces, or pod hashes aloud.
 - Never invent cluster facts. Use tool results.
@@ -55,7 +55,7 @@ export function buildSystemPrompt(options: {
     : "\nCaller memory: no prior incidents on this number.";
   const postmortem = options.postmortemSmsEnabled
     ? "- After recovery, offer a short postmortem SMS and send it with send_postmortem_sms when the caller agrees."
-    : "- After recovery, call log_postmortem to store the structured postmortem summary in the War Room, then tell the caller the summary is logged there. Do not mention text messages, SMS, delivery settings, or internal configuration. Do not apologize for messaging being unavailable.";
+    : "- After recovery, call log_postmortem to store the structured postmortem summary in the War Room, then tell the caller once, in the rollback result, that the summary is saved there. Do not mention text messages, SMS, delivery settings, or internal configuration. Do not apologize for messaging being unavailable.";
   return `${SRE_SYSTEM_PROMPT}
 ${postmortem}
 
@@ -141,10 +141,15 @@ export function isHoldingOpener(text: string | null | undefined): boolean {
   );
 }
 
+export function normalizeSpokenText(text: string): string {
+  const named = text.replace(/\bCHECKOUT DB DSN\b/g, "checkout DB DSN");
+  return named.replace(/(^|[.!?]\s+)(checkout-api)\b/gi, (_match, prefix: string) => `${prefix}Checkout-api`);
+}
+
 export function limitVoiceReply(text: string, detail: boolean, maxWords = detail ? 80 : 35): string {
   const trimmed = text.replace(/\s+/g, " ").trim();
   if (!trimmed) return "";
-  const sentences = trimmed.split(/(?<=[.!?])\s+(?=[A-Z])/);
+  const sentences = trimmed.split(/(?<=[.!?])\s+/);
   const maxSentences = detail ? 4 : 2;
   const kept: string[] = [];
   let words = 0;
@@ -179,7 +184,7 @@ export function normalizeCallerSpeech(text: string): string {
 }
 
 export function sanitizeForSpeech(text: string): string {
-  return restoreSentenceSpacing(stripSpeechMarkup(text).trim());
+  return normalizeSpokenText(restoreSentenceSpacing(stripSpeechMarkup(text).trim()));
 }
 
 export function sanitizeSpeechDelta(text: string): string {
@@ -204,7 +209,10 @@ export function joinSpeech(previous: string, delta: string): string {
   if (!delta) return previous;
   if (!previous) return delta;
   if (/\s$/.test(previous) || /^\s/.test(delta)) return previous + delta;
-  if (/[A-Za-z][.!?]$/.test(previous) && /^[A-Za-z0-9]/.test(delta)) {
+  if (/[.!?]$/.test(previous) && /^[A-Za-z]/.test(delta)) {
+    return `${previous} ${delta}`;
+  }
+  if (/[A-Za-z][.!?]$/.test(previous) && /^\d/.test(delta)) {
     return `${previous} ${delta}`;
   }
   return previous + delta;

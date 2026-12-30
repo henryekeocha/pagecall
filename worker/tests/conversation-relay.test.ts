@@ -170,6 +170,91 @@ describe("ConversationRelay protocol", () => {
     expect(spokenRelayText(sent)).toMatch(/Checkout API is healthy/);
   });
 
+  it("caps the spoken rollback result after a correct PIN", async () => {
+    class PinResult implements LlmClient {
+      readonly provider = "anthropic" as const;
+      hop = 0;
+      async *stream(_request: LlmStreamRequest): AsyncIterable<LlmStreamEvent> {
+        this.hop += 1;
+        if (this.hop === 1) {
+          yield {
+            type: "tool_calls",
+            calls: [{ id: "r1", name: "rollback_deployment", arguments: { pin: "4821" } }],
+          };
+          yield { type: "done" };
+          return;
+        }
+        yield {
+          type: "token",
+          token:
+            "Rollback is done. checkout-api is healthy. All 3 replicas are ready. The postmortem is saved in the War Room.",
+        };
+        yield { type: "done" };
+      }
+    }
+    const transcripts: string[] = [];
+    const sent: unknown[] = [];
+    const session = new ConversationSession(new PinResult(), {
+      ...hooks(sent),
+      onTranscript: (role, text, extra) => {
+        if (role === "agent" && text && !extra?.partial) transcripts.push(text);
+      },
+    });
+    await session.handle({ type: "setup", callSid: "SIM", from: "+15555550100" });
+    await session.handle({ type: "prompt", voicePrompt: "The confirmation PIN is 4821.", last: true });
+    const spoken = spokenRelayText(sent).replace(/\s+/g, " ").trim();
+    const answer = spoken.replace(/^PIN confirmed, rolling back now\.\s*/i, "");
+    expect(spoken).toBe(transcripts.at(-1));
+    expect(answer.split(/(?<=[.!?])\s+/).filter(Boolean).length).toBeLessThanOrEqual(2);
+    expect(answer).toMatch(/Checkout-api is healthy/);
+  });
+
+  it("caps the reply after an interrupt during generation", async () => {
+    class InterruptThenReply implements LlmClient {
+      readonly provider = "anthropic" as const;
+      hop = 0;
+      async *stream(request: LlmStreamRequest): AsyncIterable<LlmStreamEvent> {
+        this.hop += 1;
+        if (this.hop === 1) {
+          yield { type: "token", token: "Revision 65 is the bad rollout." };
+          await new Promise((resolve) => setTimeout(resolve, 40));
+          if (request.signal?.aborted) return;
+          yield { type: "token", token: " More detail follows." };
+          yield { type: "done" };
+          return;
+        }
+        yield {
+          type: "token",
+          token: "Roll back to revision 64. checkout-api can recover on that image. I can do that when you say so.",
+        };
+        yield { type: "done" };
+      }
+    }
+    const transcripts: string[] = [];
+    const sent: unknown[] = [];
+    const session = new ConversationSession(new InterruptThenReply(), {
+      ...hooks(sent),
+      onTranscript: (role, text, extra) => {
+        if (role === "agent" && text && !extra?.partial) transcripts.push(text);
+      },
+    });
+    await session.handle({ type: "setup", callSid: "SIM", from: "+15555550100" });
+    const first = session.handle({ type: "prompt", voicePrompt: "What is going on?", last: true });
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    await session.handle({
+      type: "interrupt",
+      utteranceUntilInterrupt: "Revision 65 is the bad rollout.",
+      durationUntilInterruptMs: 400,
+    });
+    await first;
+    sent.length = 0;
+    await session.handle({ type: "prompt", voicePrompt: "What should we do?", last: true });
+    const spoken = spokenRelayText(sent).replace(/\s+/g, " ").trim();
+    expect(spoken).toBe(transcripts.at(-1));
+    expect(spoken.split(/(?<=[.!?])\s+/).filter(Boolean).length).toBeLessThanOrEqual(2);
+    expect(spoken).not.toMatch(/(?:^|[.!?]\s+)checkout-api/);
+  });
+
   it("confirms a correct PIN before the rollback finishes", async () => {
     class SlowRollback implements LlmClient {
       readonly provider = "anthropic" as const;
@@ -414,7 +499,7 @@ describe("ConversationRelay protocol", () => {
     await session.handle({ type: "prompt", voicePrompt: "What is going on?", last: true });
     sent.length = 0;
     await session.handle({ type: "prompt", voicePrompt: "Yeah, that makes sense.", last: true });
-    expect(spokenRelayText(sent)).toBe("Checkout API is still failing. ");
+    expect(spokenRelayText(sent).trim()).toBe("Checkout API is still failing.");
     expect(spokenRelayText(sent)).not.toMatch(/waiting on the/i);
     expect(transcripts.at(-1)).toBe("Checkout API is still failing.");
   });
@@ -884,7 +969,7 @@ describe("ConversationRelay protocol", () => {
       },
     });
     await session.handle({ type: "prompt", voicePrompt: "Tell me everything.", last: true });
-    expect(spokenRelayText(sent)).toBe("Revision 36 used nginx. ");
+    expect(spokenRelayText(sent).trim()).toBe("Revision 36 used nginx.");
     expect(transcripts.at(-1)).toBe("Revision 36 used nginx.");
     expect(spokenRelayText(sent)).not.toContain("chec");
   });

@@ -4,6 +4,7 @@ import {
   isHoldingOpener,
   joinSpeech,
   limitVoiceReply,
+  normalizeSpokenText,
   normalizeCallerSpeech,
   redactInternalConfig,
   restoreSentenceSpacing,
@@ -348,7 +349,8 @@ export class ConversationSession {
 
   private emitSpeech(delta: string, allowHolding = false): void {
     if (!delta || this.activeGeneration !== this.generation) return;
-    const sentence = delta.trim();
+    const sentence = normalizeSpokenText(delta.trim());
+    delta = delta.startsWith(" ") ? ` ${sentence}` : sentence;
     if (!allowHolding && !this.answerSpoken && isHoldingOpener(sentence)) {
       this.heldOpener = sentence;
       return;

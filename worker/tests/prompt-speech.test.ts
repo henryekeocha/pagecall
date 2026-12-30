@@ -21,6 +21,10 @@ describe("speech sanitizer and postmortem prompt", () => {
     expect(sanitizeForSpeech("missing CHECKOUT_DB_DSN on boot")).toBe(
       "missing checkout DB DSN on boot",
     );
+    expect(sanitizeForSpeech("missing CHECKOUT DB DSN. checkout-api is failing.")).toBe(
+      "missing checkout DB DSN. Checkout-api is failing.",
+    );
+    expect(sanitizeForSpeech("checkout-api is failing.")).toBe("Checkout-api is failing.");
     expect(sanitizeForSpeech("missing CHECKOUT_DB_DSN")).not.toContain("CHECKOUTDBDSN");
     expect(sanitizeSpeechDelta("CHECKOUT_DB_DSN ")).toBe("checkout DB DSN ");
     expect(sanitizeSpeechDelta("_")).toBe(" ");
@@ -130,6 +134,7 @@ describe("speech sanitizer and postmortem prompt", () => {
     expect(prompt).toMatch(/roughly 35 words/);
     expect(prompt).toMatch(/plain on-call phrasing/);
     expect(prompt).toMatch(/separate short sentences/);
+    expect(prompt).toMatch(/already saved/);
     expect(prompt).toMatch(/Do not define crash looping/);
     expect(prompt).toMatch(/Let me put that plainly/);
   });
