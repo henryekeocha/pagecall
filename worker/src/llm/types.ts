@@ -8,7 +8,7 @@ export interface LlmStreamRequest {
 export type LlmStreamEvent =
   | { type: "token"; token: string }
   | { type: "tool_calls"; calls: LlmToolCall[] }
-  | { type: "done" };
+  | { type: "done"; stopReason?: string };
 
 export interface LlmClient {
   readonly provider: "openai" | "anthropic" | "demo";

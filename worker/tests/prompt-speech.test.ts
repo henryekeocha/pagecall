@@ -4,8 +4,11 @@ import {
   redactInternalConfig,
   sanitizeForSpeech,
   sanitizeSpeechDelta,
+  joinSpeech,
   normalizeCallerSpeech,
+  restoreSentenceSpacing,
   speakUpperSnakeIdentifiers,
+  spokenPrefixForHeard,
   splitSpeakableSpeech,
   trimToCompleteSentences,
 } from "../src/llm/prompt";
@@ -26,6 +29,21 @@ describe("speech sanitizer and postmortem prompt", () => {
     expect(sanitizeSpeechDelta(" 3.")).toBe(" 3.");
     expect(sanitizeSpeechDelta("0 o")).toBe("0 o");
     expect(sanitizeSpeechDelta("f 3.")).toBe("f 3.");
+  });
+
+  it("does not insert spaces inside version numbers or decimals", () => {
+    expect(joinSpeech("v2.", "0.0-rc1")).toBe("v2.0.0-rc1");
+    expect(joinSpeech("revision 3.", "14 is ready.")).toBe("revision 3.14 is ready.");
+    expect(restoreSentenceSpacing("fault injection for checkout-api v2.0.0-rc1")).toBe(
+      "fault injection for checkout-api v2.0.0-rc1",
+    );
+    expect(restoreSentenceSpacing("looping.It fails")).toBe("looping. It fails");
+    expect(
+      spokenPrefixForHeard(
+        "Looking at the logs now. The change cause is v2.0.0-rc1.",
+        "The change cause is v2. 0.0-rc1.",
+      ),
+    ).toBe("Looking at the logs now. The change cause is v2.0.0-rc1.");
   });
 
   it("does not leak internal configuration names into speech", () => {
@@ -64,6 +82,10 @@ describe("speech sanitizer and postmortem prompt", () => {
     expect(
       trimToCompleteSentences("Revision 36 used nginx. The recorded change cause is missing the chec"),
     ).toBe("Revision 36 used nginx.");
+    expect(trimToCompleteSentences("The change cause is v2.0.0-rc1, missing the chec")).toBe("");
+    expect(
+      trimToCompleteSentences("Looking at the logs now. The change cause is v2.0.0-rc1, missing the chec"),
+    ).toBe("Looking at the logs now.");
     expect(normalizeCallerSpeech("What is CrashLoopBing in checkout API?")).toBe(
       "What is crash looping in checkout API?",
     );
@@ -83,7 +105,8 @@ describe("speech sanitizer and postmortem prompt", () => {
     });
     expect(prompt).toMatch(/CrashLoopBing/);
     expect(prompt).toMatch(/air logs/);
-    expect(prompt).toMatch(/Do not define CrashLoopBackOff/);
+    expect(prompt).toMatch(/lead with the diagnosis/);
+    expect(prompt).toMatch(/Do not define crash looping/);
     expect(prompt).toMatch(/Let me put that plainly/);
   });
 

@@ -36,7 +36,8 @@ export class AnthropicClient implements LlmClient {
       },
       body: JSON.stringify({
         model: this.model || DEFAULT_ANTHROPIC_MODEL,
-        max_tokens: 700,
+        max_tokens: 1200,
+        thinking: { type: "disabled" },
         stream: true,
         system,
         tools: anthropicTools({ postmortemSmsEnabled: this.postmortemSmsEnabled }),
@@ -51,6 +52,7 @@ export class AnthropicClient implements LlmClient {
 
     const toolAcc = new Map<number, { id: string; name: string; args: string }>();
     let currentIndex = -1;
+    let stopReason: string | undefined;
 
     for await (const event of iterateSseEvents(response.body, request.signal)) {
       if (request.signal?.aborted) return;
@@ -62,6 +64,10 @@ export class AnthropicClient implements LlmClient {
         continue;
       }
       const type = String(parsed.type ?? event.event);
+      if (type === "message_delta") {
+        const delta = parsed.delta as { stop_reason?: string } | undefined;
+        if (delta?.stop_reason) stopReason = delta.stop_reason;
+      }
       if (type === "content_block_start") {
         const block = parsed.content_block as
           | { type?: string; id?: string; name?: string }
@@ -101,7 +107,7 @@ export class AnthropicClient implements LlmClient {
         .filter((call) => call.name);
       if (calls.length) yield { type: "tool_calls", calls };
     }
-    yield { type: "done" };
+    yield { type: "done", stopReason };
   }
 }
 

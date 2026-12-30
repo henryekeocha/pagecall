@@ -7,6 +7,7 @@ import {
   sanitizeForSpeech,
   sanitizeSpeechDelta,
   splitSpeakableSpeech,
+  spokenPrefixForHeard,
   trimToCompleteSentences,
 } from "../llm/prompt";
 import type { ChatMessage, LlmToolCall } from "../types";
@@ -21,6 +22,9 @@ import {
   splitSpokenSentences,
   stripPinRequests,
 } from "./pin-speech";
+
+const MAX_CALL_MESSAGES = 24;
+const MAX_MESSAGE_CHARS = 1200;
 import { parseRelayMessage, textToken, type RelayInbound } from "./protocol";
 
 export interface SessionSnapshot {
@@ -77,6 +81,8 @@ export class ConversationSession {
   private setupInFlight: Promise<void> | null = null;
   private promptChain = Promise.resolve();
   private speechHold = "";
+  private pendingSentence = "";
+  private truncatedReply = false;
 
   constructor(
     private readonly llm: LlmClient,
@@ -111,9 +117,11 @@ export class ConversationSession {
     this.spoken = "";
     this.committedSpeech = "";
     this.speechHold = "";
+    this.pendingSentence = "";
   }
 
   snapshot(): SessionSnapshot {
+    this.boundHistory();
     return {
       messages: this.messages.map((message) => ({ ...message })),
       spoken: this.spoken,
@@ -137,6 +145,19 @@ export class ConversationSession {
     this.turnCount = snapshot.turnCount;
     this.pinRequested = snapshot.pinRequested;
     this.interruptedHeard = snapshot.interruptedHeard;
+    this.boundHistory();
+  }
+
+  private boundHistory(): void {
+    const system = this.messages[0]?.role === "system" ? [this.messages[0]] : [];
+    const rest = (system.length ? this.messages.slice(1) : this.messages).map((message) => ({
+      ...message,
+      content:
+        message.content.length > MAX_MESSAGE_CHARS
+          ? `${message.content.slice(0, MAX_MESSAGE_CHARS).trim()}…`
+          : message.content,
+    }));
+    this.messages = [...system, ...rest.slice(-MAX_CALL_MESSAGES)];
   }
 
   async handleRaw(raw: string): Promise<void> {
@@ -226,6 +247,8 @@ export class ConversationSession {
     const spoken = this.normalizeHeard(this.spoken || this.committedSpeech || this.lastAgentText);
     if (!spoken) return heard;
     if (!heard) return spoken;
+    const matched = spokenPrefixForHeard(spoken, heard);
+    if (matched) return matched;
     if (spoken === heard || spoken.startsWith(heard)) return spoken.startsWith(heard) ? heard : spoken;
     const index = spoken.toLowerCase().indexOf(heard.toLowerCase());
     if (index > 0) return spoken.slice(0, index + heard.length).trim();
@@ -322,7 +345,10 @@ export class ConversationSession {
     const spoken = sanitizeSpeechDelta(speak);
     if (!spoken) return;
     if (!this.stripPinThisTurn) {
-      this.emitSpeech(spoken);
+      this.pendingSentence = joinSpeech(this.pendingSentence, spoken);
+      const { complete, rest } = splitSpokenSentences(this.pendingSentence);
+      this.pendingSentence = rest;
+      for (const sentence of complete) this.emitSpeech(sentence);
       return;
     }
     this.pinSentence = joinSpeech(this.pinSentence, spoken);
@@ -345,6 +371,8 @@ export class ConversationSession {
     this.spoken = "";
     this.pinSentence = "";
     this.speechHold = "";
+    this.pendingSentence = "";
+    this.truncatedReply = false;
     this.interruptedHeard = "";
     this.stripPinThisTurn = this.shouldStripPinRequests();
     this.lastAck = "";
@@ -370,17 +398,21 @@ export class ConversationSession {
         } else {
           this.messages.unshift({ role: "system", content: this.hooks.systemPrompt() });
         }
+        this.boundHistory();
 
         for await (const event of this.llm.stream({ messages: this.messages, signal })) {
           if (signal.aborted) return;
           if (event.type === "token") {
             assistantText = joinSpeech(assistantText, event.token);
             this.speakDelta(event.token);
-            if (this.spoken) {
-              await this.hooks.onTranscript("agent", this.spoken, { partial: true });
+            const preview = joinSpeech(this.spoken, this.pendingSentence).trim();
+            if (preview) {
+              await this.hooks.onTranscript("agent", preview, { partial: true });
             }
           } else if (event.type === "tool_calls") {
             pendingTools = event.calls;
+          } else if (event.type === "done" && event.stopReason === "max_tokens") {
+            this.truncatedReply = true;
           }
         }
 
@@ -439,11 +471,19 @@ export class ConversationSession {
 
         this.speakDelta("", true);
         this.flushPinBuffer(true);
+        if (this.truncatedReply) {
+          this.pendingSentence = "";
+        } else if (this.pendingSentence.trim()) {
+          this.emitSpeech(this.pendingSentence);
+          this.pendingSentence = "";
+        }
         let spokenBody = sanitizeForSpeech(this.spoken);
         if (!spokenBody && !this.stripPinThisTurn) {
           spokenBody = sanitizeForSpeech(assistantText) || assistantText;
         }
-        if (spokenBody && !/[.!?]$/.test(spokenBody.trim())) {
+        if (this.truncatedReply) {
+          spokenBody = trimToCompleteSentences(spokenBody);
+        } else if (spokenBody && !/[.!?]$/.test(spokenBody.trim())) {
           spokenBody = `${spokenBody.trim()}.`;
           this.emitSpeech(".");
         }

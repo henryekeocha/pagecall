@@ -624,10 +624,18 @@ describe("ConversationRelay protocol", () => {
   it("ends an interrupted reply on a complete sentence", async () => {
     const transcripts: string[] = [];
     const sent: unknown[] = [];
+    class CutoffClient implements LlmClient {
+      readonly provider = "anthropic" as const;
+      async *stream(_request: LlmStreamRequest): AsyncIterable<LlmStreamEvent> {
+        yield {
+          type: "token",
+          token: "Revision 36 used nginx. The recorded change cause is missing the chec",
+        };
+        yield { type: "done", stopReason: "max_tokens" };
+      }
+    }
     const session = new ConversationSession(
-      new ScriptedSpeechClient([
-        "Revision 36 used nginx. The recorded change cause is missing the chec",
-      ]),
+      new CutoffClient(),
       {
         ...hooks(sent),
         onTranscript: (role, text, extra) => {
@@ -642,6 +650,76 @@ describe("ConversationRelay protocol", () => {
       durationUntilInterruptMs: 500,
     });
     expect(transcripts.at(-1)).toBe("Revision 36 used nginx.");
+  });
+
+  it("ends a max_tokens reply on a complete sentence", async () => {
+    class TruncatedClient implements LlmClient {
+      readonly provider = "anthropic" as const;
+      async *stream(_request: LlmStreamRequest): AsyncIterable<LlmStreamEvent> {
+        yield { type: "token", token: "Revision 36 used nginx. The recorded change cause is missing the chec" };
+        yield { type: "done", stopReason: "max_tokens" };
+      }
+    }
+    const transcripts: string[] = [];
+    const sent: unknown[] = [];
+    const session = new ConversationSession(new TruncatedClient(), {
+      ...hooks(sent),
+      onTranscript: (role, text, extra) => {
+        if (role === "agent" && text && !extra?.partial) transcripts.push(text);
+      },
+    });
+    await session.handle({ type: "prompt", voicePrompt: "Tell me everything.", last: true });
+    expect(spokenRelayText(sent)).toBe("Revision 36 used nginx. ");
+    expect(transcripts.at(-1)).toBe("Revision 36 used nginx.");
+    expect(spokenRelayText(sent)).not.toContain("chec");
+  });
+
+  it("restores an interrupted opening when spacing differs", async () => {
+    const transcripts: Array<{ text: string; interrupted?: boolean }> = [];
+    const sent: unknown[] = [];
+    const session = new ConversationSession(
+      new ScriptedSpeechClient([
+        "Looking at the logs now. The recorded change cause is v2.0.0-rc1.",
+      ]),
+      {
+        ...hooks(sent),
+        onTranscript: (role, text, extra) => {
+          if (role === "agent" && text && !extra?.partial) {
+            transcripts.push({ text, interrupted: extra?.interrupted });
+          }
+        },
+      },
+    );
+    await session.handle({ type: "prompt", voicePrompt: "Check the logs.", last: true });
+    await session.handle({
+      type: "interrupt",
+      utteranceUntilInterrupt: "The recorded change cause is v2. 0.0-rc1.",
+      durationUntilInterruptMs: 800,
+    });
+    expect(transcripts.at(-1)).toMatchObject({
+      text: "Looking at the logs now. The recorded change cause is v2.0.0-rc1.",
+      interrupted: true,
+    });
+  });
+
+  it("keeps stored call history bounded", async () => {
+    const sent: unknown[] = [];
+    const session = new ConversationSession(new ScriptedSpeechClient(["Checkout API is healthy."]), hooks(sent));
+    await session.handle({ type: "setup", callSid: "SIM", from: "+15555550100" });
+    session.restore({
+      ...session.snapshot(),
+      messages: [
+        { role: "system", content: "You are an SRE." },
+        ...Array.from({ length: 40 }, (_, index) => ({
+          role: index % 2 === 0 ? ("user" as const) : ("assistant" as const),
+          content: `turn ${index} ${"detail ".repeat(300)}`,
+        })),
+      ],
+    });
+    const saved = session.snapshot();
+    expect(saved.messages.length).toBeLessThanOrEqual(25);
+    expect(saved.messages[0]?.role).toBe("system");
+    expect(saved.messages.every((message) => message.content.length <= 1201)).toBe(true);
   });
 
   it("keeps interrupted agent text in the transcript", async () => {

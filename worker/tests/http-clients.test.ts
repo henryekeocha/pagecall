@@ -104,6 +104,25 @@ describe("HTTP clients on Cloudflare Workers", () => {
     expect(payload.model).toBe(DEFAULT_ANTHROPIC_MODEL);
     expect(payload.model).toBe("claude-haiku-5-5");
     expect(payload).not.toHaveProperty("temperature");
+    expect(payload.thinking).toEqual({ type: "disabled" });
+    expect(payload.max_tokens).toBe(1200);
+  });
+
+  it("reports an Anthropic max_tokens stop reason", async () => {
+    const { fetchImpl } = recordingFetch(() =>
+      sseResponse([
+        'event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"type":"text_delta","text":"The pod is failing."}}\n\n',
+        'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"max_tokens"}}\n\n',
+      ]),
+    );
+    const client = new AnthropicClient("key", "", fetchImpl);
+    const events: string[] = [];
+    for await (const event of client.stream({
+      messages: [{ role: "user", content: "status" }],
+    })) {
+      events.push(event.type === "done" ? `done:${event.stopReason ?? ""}` : event.type);
+    }
+    expect(events).toContain("done:max_tokens");
   });
 
   it("invokes OpenAI fetchImpl with this === undefined", async () => {

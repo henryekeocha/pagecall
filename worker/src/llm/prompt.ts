@@ -7,7 +7,7 @@ Speaking rules:
 - Answer directly. Do not open with filler such as "On it", "Right", "Okay, I'll check that now", "Let me pull", "Let me put that plainly", or "The short answer is coming now".
 - Use at most one short opener, and only when a lookup will take a moment. If the answer is ready, start with the answer.
 - Finish every reply on a complete sentence. Do not stop mid-word or mid-sentence.
-- If speech recognition writes CrashLoopBing, crash loop bing, or similar, treat that as crash looping and diagnose the service. Do not define CrashLoopBackOff unless the caller asks what the term means.
+- If the caller asks what is crash looping, which pod is failing, or uses a mishearing such as CrashLoopBing, lead with the diagnosis: which revision, which pod, and why it is failing. Do not define crash looping, CrashLoopBackOff, or other Kubernetes terms unless the caller asks what the term means.
 - If speech recognition writes air logs, treat that as a request to check the error logs.
 - Do not narrate corrections of your own earlier replies. If you were interrupted, answer the new question and do not repeat the interrupted content.
 - Mention a previous incident only in the first reply of the call, and only in one short sentence.
@@ -99,12 +99,42 @@ export function restoreSentenceSpacing(text: string): string {
   return text.replace(/([.!?])([A-Za-z])/g, "$1 $2");
 }
 
+export function compactSpeech(text: string): string {
+  return text.toLowerCase().replace(/[^a-z0-9]+/g, "");
+}
+
+export function spokenPrefixForHeard(spoken: string, heard: string): string | null {
+  const spokenCompact = compactSpeech(spoken);
+  const heardCompact = compactSpeech(heard);
+  if (!spokenCompact || !heardCompact) return null;
+  const start = spokenCompact.indexOf(heardCompact);
+  if (start < 0) return null;
+  const endCompact = start + heardCompact.length;
+  let seen = 0;
+  for (let index = 0; index < spoken.length; index += 1) {
+    if (/[a-z0-9]/i.test(spoken[index] ?? "")) seen += 1;
+    if (seen >= endCompact) {
+      let end = index + 1;
+      while (end < spoken.length && /[.!?]/.test(spoken[end] ?? "") && !/\d/.test(spoken[end + 1] ?? "")) {
+        end += 1;
+      }
+      return spoken.slice(0, end).trim();
+    }
+  }
+  return spoken.trim();
+}
+
+const SENTENCE_END = /[.!?]["']?(?=\s|$|[A-Z])/g;
+
 export function trimToCompleteSentences(text: string): string {
   const trimmed = text.replace(/\s+/g, " ").trim();
   if (!trimmed) return "";
-  if (/[.!?]["']?$/.test(trimmed)) return trimmed;
-  const match = trimmed.match(/^[\s\S]*[.!?]["']?/);
-  return match ? match[0].trim() : "";
+  if (/[.!?]["']?$/.test(trimmed) && !/\d\.\d$/.test(trimmed)) return trimmed;
+  let end = -1;
+  for (const match of trimmed.matchAll(SENTENCE_END)) {
+    end = (match.index ?? 0) + match[0].length;
+  }
+  return end > 0 ? trimmed.slice(0, end).trim() : "";
 }
 
 export function normalizeCallerSpeech(text: string): string {
@@ -140,7 +170,7 @@ export function joinSpeech(previous: string, delta: string): string {
   if (!delta) return previous;
   if (!previous) return delta;
   if (/\s$/.test(previous) || /^\s/.test(delta)) return previous + delta;
-  if (/[.!?]$/.test(previous) && /^[A-Za-z0-9]/.test(delta)) {
+  if (/[.!?]$/.test(previous) && /^[A-Za-z]/.test(delta)) {
     return `${previous} ${delta}`;
   }
   return previous + delta;
