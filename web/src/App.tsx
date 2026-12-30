@@ -189,10 +189,9 @@ export default function App() {
     }
     try {
       if (!simRef.current || simRef.current.readyState !== WebSocket.OPEN) {
-        setNotice("Connect the simulator before sending a prompt.");
-        return;
+        await connectSimulator(snapshot.incidentId);
       }
-      simRef.current.send(
+      simRef.current?.send(
         JSON.stringify({ type: "prompt", voicePrompt: simText.trim(), last: true }),
       );
     } catch (err) {

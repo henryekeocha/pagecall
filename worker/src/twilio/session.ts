@@ -1,12 +1,13 @@
 import type { LlmClient } from "../llm/types";
 import {
   joinSpeech,
+  normalizeCallerSpeech,
   redactInternalConfig,
   restoreSentenceSpacing,
   sanitizeForSpeech,
   sanitizeSpeechDelta,
-  openingMayBeFiller,
-  stripFillerOpeners,
+  splitSpeakableSpeech,
+  trimToCompleteSentences,
 } from "../llm/prompt";
 import type { ChatMessage, LlmToolCall } from "../types";
 import { auditArgs, executeTool, type ToolResult, type ToolRuntime } from "../tools/execute";
@@ -21,6 +22,18 @@ import {
   stripPinRequests,
 } from "./pin-speech";
 import { parseRelayMessage, textToken, type RelayInbound } from "./protocol";
+
+export interface SessionSnapshot {
+  messages: ChatMessage[];
+  spoken: string;
+  committedSpeech: string;
+  lastAck: string;
+  lastCallerText: string;
+  lastAgentText: string;
+  turnCount: number;
+  pinRequested: boolean;
+  interruptedHeard: string;
+}
 
 export interface SessionHooks {
   sendRelay: (payload: unknown) => void;
@@ -61,9 +74,9 @@ export class ConversationSession {
   private stripPinThisTurn = false;
   private pinSentence = "";
   private interruptedHeard = "";
-  private inbound = Promise.resolve();
-  private pendingLead = "";
-  private leadReleased = false;
+  private setupInFlight: Promise<void> | null = null;
+  private promptChain = Promise.resolve();
+  private speechHold = "";
 
   constructor(
     private readonly llm: LlmClient,
@@ -97,6 +110,33 @@ export class ConversationSession {
   clearSpoken(): void {
     this.spoken = "";
     this.committedSpeech = "";
+    this.speechHold = "";
+  }
+
+  snapshot(): SessionSnapshot {
+    return {
+      messages: this.messages.map((message) => ({ ...message })),
+      spoken: this.spoken,
+      committedSpeech: this.committedSpeech,
+      lastAck: this.lastAck,
+      lastCallerText: this.lastCallerText,
+      lastAgentText: this.lastAgentText,
+      turnCount: this.turnCount,
+      pinRequested: this.pinRequested,
+      interruptedHeard: this.interruptedHeard,
+    };
+  }
+
+  restore(snapshot: SessionSnapshot): void {
+    this.messages = snapshot.messages.map((message) => ({ ...message }));
+    this.spoken = snapshot.spoken;
+    this.committedSpeech = snapshot.committedSpeech;
+    this.lastAck = snapshot.lastAck;
+    this.lastCallerText = snapshot.lastCallerText;
+    this.lastAgentText = snapshot.lastAgentText;
+    this.turnCount = snapshot.turnCount;
+    this.pinRequested = snapshot.pinRequested;
+    this.interruptedHeard = snapshot.interruptedHeard;
   }
 
   async handleRaw(raw: string): Promise<void> {
@@ -113,17 +153,35 @@ export class ConversationSession {
       await this.handleNow(message);
       return;
     }
-    const run = this.inbound.then(() => this.handleNow(message));
-    this.inbound = run.catch(() => undefined);
-    await run;
+    if (message.type === "setup") {
+      const setup = this.handleNow(message);
+      this.setupInFlight = setup;
+      try {
+        await setup;
+      } finally {
+        if (this.setupInFlight === setup) this.setupInFlight = null;
+      }
+      return;
+    }
+    if (this.setupInFlight) await this.setupInFlight;
+    if (message.type === "prompt" || message.type === "dtmf") {
+      this.abortInFlight("new-prompt");
+      const run = this.promptChain.then(() => this.handleNow(message));
+      this.promptChain = run.catch(() => undefined);
+      await run;
+      return;
+    }
+    await this.handleNow(message);
   }
 
   private async handleNow(message: RelayInbound): Promise<void> {
     switch (message.type) {
       case "setup":
         await this.hooks.onSetup(message);
-        this.messages = [{ role: "system", content: this.hooks.systemPrompt() }];
-        this.pinRequested = Boolean(this.hooks.pinAlreadyRequested?.());
+        if (message.connectionType !== "reconnect" || this.messages.length === 0) {
+          this.messages = [{ role: "system", content: this.hooks.systemPrompt() }];
+        }
+        this.pinRequested = this.pinRequested || Boolean(this.hooks.pinAlreadyRequested?.());
         return;
       case "prompt":
         await this.handlePrompt(message.voicePrompt, message.last);
@@ -153,9 +211,10 @@ export class ConversationSession {
       return;
     }
     this.abortInFlight("new-prompt");
-    this.lastCallerText = text;
+    const intended = normalizeCallerSpeech(text);
+    this.lastCallerText = intended;
     await this.hooks.onTranscript("caller", text);
-    this.messages.push({ role: "user", content: text });
+    this.messages.push({ role: "user", content: intended });
     await this.runTurn();
   }
 
@@ -164,9 +223,7 @@ export class ConversationSession {
   }
 
   private heardWithSpokenLead(heard: string): string {
-    const spoken = this.normalizeHeard(
-      this.spoken || this.pendingLead || this.committedSpeech || this.lastAgentText,
-    );
+    const spoken = this.normalizeHeard(this.spoken || this.committedSpeech || this.lastAgentText);
     if (!spoken) return heard;
     if (!heard) return spoken;
     if (spoken === heard || spoken.startsWith(heard)) return spoken.startsWith(heard) ? heard : spoken;
@@ -178,8 +235,12 @@ export class ConversationSession {
 
   private async handleInterrupt(utterance: string): Promise<void> {
     const playbackFinished = !this.turnActive && Boolean(this.committedSpeech || this.lastAgentText);
-    const heard = this.heardWithSpokenLead(
-      this.normalizeHeard(utterance || this.spoken || this.committedSpeech),
+    const heard = trimToCompleteSentences(
+      this.heardWithSpokenLead(
+        this.normalizeHeard(utterance || this.spoken || this.committedSpeech || this.lastAgentText),
+      ),
+    ) || this.heardWithSpokenLead(
+      this.normalizeHeard(utterance || this.spoken || this.committedSpeech || this.lastAgentText),
     );
     this.abortInFlight("barge-in");
     this.heard = heard;
@@ -254,35 +315,18 @@ export class ConversationSession {
     }
   }
 
-  private speakDelta(delta: string): void {
-    const spoken = sanitizeSpeechDelta(delta);
+  private speakDelta(delta: string, flush = false): void {
+    this.speechHold += delta;
+    const { speak, hold } = splitSpeakableSpeech(this.speechHold, flush);
+    this.speechHold = hold;
+    const spoken = sanitizeSpeechDelta(speak);
     if (!spoken) return;
     if (!this.stripPinThisTurn) {
-      this.emitLeadOrSpeech(spoken);
+      this.emitSpeech(spoken);
       return;
     }
     this.pinSentence = joinSpeech(this.pinSentence, spoken);
     this.flushPinBuffer(false);
-  }
-
-  private emitLeadOrSpeech(delta: string): void {
-    if (this.leadReleased) {
-      this.emitSpeech(delta);
-      return;
-    }
-    this.pendingLead = joinSpeech(this.pendingLead, delta);
-    if (openingMayBeFiller(this.pendingLead)) return;
-    this.releaseLead();
-  }
-
-  private releaseLead(): void {
-    if (this.leadReleased) return;
-    const trailing = /\s$/.test(this.pendingLead) ? " " : "";
-    const cleaned = stripFillerOpeners(this.pendingLead);
-    this.pendingLead = "";
-    if (!cleaned) return;
-    this.leadReleased = true;
-    this.emitSpeech(`${cleaned}${trailing}`);
   }
 
   private async speakAck(text: string): Promise<void> {
@@ -300,8 +344,7 @@ export class ConversationSession {
     this.turnActive = true;
     this.spoken = "";
     this.pinSentence = "";
-    this.pendingLead = "";
-    this.leadReleased = false;
+    this.speechHold = "";
     this.interruptedHeard = "";
     this.stripPinThisTurn = this.shouldStripPinRequests();
     this.lastAck = "";
@@ -394,15 +437,15 @@ export class ConversationSession {
           continue;
         }
 
+        this.speakDelta("", true);
         this.flushPinBuffer(true);
-        this.releaseLead();
-        let spokenBody = stripFillerOpeners(sanitizeForSpeech(this.spoken));
+        let spokenBody = sanitizeForSpeech(this.spoken);
         if (!spokenBody && !this.stripPinThisTurn) {
-          spokenBody = stripFillerOpeners(sanitizeForSpeech(assistantText) || assistantText);
+          spokenBody = sanitizeForSpeech(assistantText) || assistantText;
         }
-        if (spokenBody && spokenBody !== sanitizeForSpeech(this.spoken) && this.spoken) {
-          // Keep the stored transcript aligned with the cleaned reply.
-          spokenBody = stripFillerOpeners(spokenBody);
+        if (spokenBody && !/[.!?]$/.test(spokenBody.trim())) {
+          spokenBody = `${spokenBody.trim()}.`;
+          this.emitSpeech(".");
         }
         if (!spokenBody) {
           spokenBody = this.stripPinThisTurn

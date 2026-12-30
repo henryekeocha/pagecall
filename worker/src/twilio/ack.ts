@@ -76,9 +76,9 @@ export function holdingLine(userText: string, turnIndex = 0, previous?: string |
   if (/\b(postmortem|escalat|get someone|hand off|handoff)\b/i.test(userText)) return null;
   if (/\b(roll(?:\s+it|\s+that|\s+this)?\s*back|rollback)\b/i.test(userText)) return null;
   if (/\b(cut to the chase|short version|bottom line|what should we do)\b/i.test(userText)) {
-    return pickAck(["Let me put that plainly.", "Here's the short version."], turnIndex, previous);
+    return null;
   }
-  if (/\b(error logs?|check the logs|look at the logs|logs)\b/i.test(userText) && !/\bpostmortem\b/i.test(userText)) {
+  if (/\b(error logs?|air logs?|check the logs|look at the logs|logs)\b/i.test(userText) && !/\bpostmortem\b/i.test(userText)) {
     return pickAck(["I'll check the logs.", "Looking at the logs now."], turnIndex, previous);
   }
   if (/\b(deploy|revision|rollout)\b/i.test(userText)) {

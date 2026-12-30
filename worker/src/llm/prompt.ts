@@ -4,8 +4,11 @@ Speaking rules:
 - Talk like a colleague on the phone. Use short spoken sentences. One idea per sentence.
 - Keep each reply to two or three short sentences unless the caller asks for detail. Do not add a fourth sentence that repeats the status.
 - Vary your wording. Do not reuse the same canned sentence across turns.
-- Answer directly. Do not open with filler such as "On it", "Right", "Okay, I'll check that now", "Let me pull", or "The short answer is coming now".
+- Answer directly. Do not open with filler such as "On it", "Right", "Okay, I'll check that now", "Let me pull", "Let me put that plainly", or "The short answer is coming now".
 - Use at most one short opener, and only when a lookup will take a moment. If the answer is ready, start with the answer.
+- Finish every reply on a complete sentence. Do not stop mid-word or mid-sentence.
+- If speech recognition writes CrashLoopBing, crash loop bing, or similar, treat that as crash looping and diagnose the service. Do not define CrashLoopBackOff unless the caller asks what the term means.
+- If speech recognition writes air logs, treat that as a request to check the error logs.
 - Do not narrate corrections of your own earlier replies. If you were interrupted, answer the new question and do not repeat the interrupted content.
 - Mention a previous incident only in the first reply of the call, and only in one short sentence.
 - Never use template labels such as "Customer impact:", "Root cause:", or "Next step:".
@@ -96,40 +99,19 @@ export function restoreSentenceSpacing(text: string): string {
   return text.replace(/([.!?])([A-Za-z])/g, "$1 $2");
 }
 
-const FILLER_OPENER =
-  /^(?:(?:on it|right|okay|ok|alright|got it)[.!,]?\s+|the short answer is coming now[.!]?\s+|let me pull [^.?!]*[.!]?\s+|okay,? i(?:'|’)ll check that now[.!]?\s+|i(?:'|’)ll check that now[.!]?\s+|i(?:'|’)ll check health[.!]?\s+)+/i;
-
-const FILLER_PREFIXES = [
-  "on it",
-  "right",
-  "okay",
-  "ok",
-  "alright",
-  "got it",
-  "the short answer is coming now",
-  "let me pull",
-  "okay, i'll check that now",
-  "i'll check that now",
-  "i'll check health",
-];
-
-export function openingMayBeFiller(text: string): boolean {
-  const value = text.trim().toLowerCase().replace(/[’]/g, "'");
-  if (!value) return true;
-  const rest = stripFillerOpeners(text);
-  if (!rest) return true;
-  if (rest !== text.trim()) return false;
-  return FILLER_PREFIXES.some((prefix) => prefix.startsWith(value));
+export function trimToCompleteSentences(text: string): string {
+  const trimmed = text.replace(/\s+/g, " ").trim();
+  if (!trimmed) return "";
+  if (/[.!?]["']?$/.test(trimmed)) return trimmed;
+  const match = trimmed.match(/^[\s\S]*[.!?]["']?/);
+  return match ? match[0].trim() : "";
 }
 
-export function stripFillerOpeners(text: string): string {
-  let next = text.trim();
-  for (let i = 0; i < 3; i += 1) {
-    const stripped = next.replace(FILLER_OPENER, "").trim();
-    if (stripped === next) break;
-    next = stripped;
-  }
-  return next;
+export function normalizeCallerSpeech(text: string): string {
+  return text
+    .replace(/\bcrash\s*loop\s*bing\b/gi, "crash looping")
+    .replace(/\bcrashloopbing\b/gi, "crash looping")
+    .replace(/\bair logs?\b/gi, "error logs");
 }
 
 export function sanitizeForSpeech(text: string): string {
@@ -138,13 +120,20 @@ export function sanitizeForSpeech(text: string): string {
 
 export function sanitizeSpeechDelta(text: string): string {
   if (!text) return "";
-  const leadingSpace = /^\s/.test(text);
-  const trailingSpace = /\s$/.test(text);
+  const leadingSpace = /^\s/.test(text) || /^_/.test(text);
+  const trailingSpace = /\s$/.test(text) || /_$/.test(text);
   const cleaned = stripSpeechMarkup(text).trim();
   if (!cleaned) {
     return /[\s_]/.test(text) ? " " : "";
   }
   return `${leadingSpace ? " " : ""}${cleaned}${trailingSpace ? " " : ""}`;
+}
+
+export function splitSpeakableSpeech(buffer: string, flush: boolean): { speak: string; hold: string } {
+  if (flush || !buffer) return { speak: buffer, hold: "" };
+  const match = buffer.match(/^(.*?)((?:[A-Z][A-Z0-9]*)(?:_[A-Z0-9]*)*_?)$/);
+  if (!match?.[2]) return { speak: buffer, hold: "" };
+  return { speak: match[1] ?? "", hold: match[2] };
 }
 
 export function joinSpeech(previous: string, delta: string): string {

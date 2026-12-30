@@ -54,5 +54,6 @@ describe("conversation acknowledgements and handoff intent", () => {
     ).toBeNull();
     expect(holdingLine("Roll it back.")).toBeNull();
     expect(holdingLine("Yeah, that makes sense.")).toBeNull();
+    expect(holdingLine("Wait, cut to the chase. What should we do?")).toBeNull();
   });
 });

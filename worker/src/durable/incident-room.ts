@@ -11,7 +11,7 @@ import { formatCallerContext } from "../memory/format";
 import { callDurationExceeded } from "../security/rate-limit";
 import { sendSms } from "../twilio/rest";
 import { isPinRequest } from "../twilio/pin-speech";
-import { ConversationSession } from "../twilio/session";
+import { ConversationSession, type SessionSnapshot } from "../twilio/session";
 import { redactInternalConfig } from "../llm/prompt";
 import type {
   EscalationRecord,
@@ -127,6 +127,7 @@ export class IncidentRoom extends DurableObject<Env> {
     this.setMeta("callerOutcomeKey", "");
     this.setMeta("lastCallerText", "");
     this.setMeta("lastAgentText", "");
+    this.setMeta("sessionState", "");
     this.setMeta("pinRequested", "");
     this.setMeta("clusterCache", "");
     this.setMeta("deployCache", "");
@@ -407,6 +408,7 @@ export class IncidentRoom extends DurableObject<Env> {
     const raw = typeof message === "string" ? message : new TextDecoder().decode(message);
     const session = this.ensureSession(ws);
     await session.handleRaw(raw);
+    this.saveSession(session);
   }
 
   async webSocketClose(ws: WebSocket, code: number, reason: string): Promise<void> {
@@ -614,7 +616,43 @@ export class IncidentRoom extends DurableObject<Env> {
       pinAlreadyRequested: () => this.meta("pinRequested") === "true",
       markPinRequested: () => this.setMeta("pinRequested", "true"),
     });
+    this.restoreSession(this.session);
     return this.session;
+  }
+
+  private saveSession(session: ConversationSession): void {
+    this.setMeta("sessionState", JSON.stringify(session.snapshot()));
+  }
+
+  private restoreSession(session: ConversationSession): void {
+    if (this.meta("callActive") !== "true") return;
+    const raw = this.meta("sessionState");
+    if (raw) {
+      try {
+        session.restore(JSON.parse(raw) as SessionSnapshot);
+        return;
+      } catch {
+        // Fall through and rebuild from the stored transcript.
+      }
+    }
+    const messages = this.readTranscripts()
+      .filter((turn) => turn.role === "caller" || turn.role === "agent")
+      .map((turn) => ({
+        role: turn.role === "caller" ? ("user" as const) : ("assistant" as const),
+        content: turn.text,
+      }));
+    if (messages.length === 0) return;
+    session.restore({
+      messages: [{ role: "system", content: "" }, ...messages],
+      spoken: this.meta("lastAgentText") ?? "",
+      committedSpeech: this.meta("lastAgentText") ?? "",
+      lastAck: "",
+      lastCallerText: this.meta("lastCallerText") ?? "",
+      lastAgentText: this.meta("lastAgentText") ?? "",
+      turnCount: messages.filter((message) => message.role === "user").length,
+      pinRequested: this.meta("pinRequested") === "true",
+      interruptedHeard: "",
+    });
   }
 
   private async recordPostmortem(record: PostmortemRecord): Promise<void> {

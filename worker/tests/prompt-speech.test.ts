@@ -4,8 +4,10 @@ import {
   redactInternalConfig,
   sanitizeForSpeech,
   sanitizeSpeechDelta,
+  normalizeCallerSpeech,
   speakUpperSnakeIdentifiers,
-  stripFillerOpeners,
+  splitSpeakableSpeech,
+  trimToCompleteSentences,
 } from "../src/llm/prompt";
 import { anthropicTools, openaiTools, toolDefinitions } from "../src/tools/definitions";
 
@@ -53,16 +55,36 @@ describe("speech sanitizer and postmortem prompt", () => {
     expect(prompt).toMatch(/run the tool in the same turn/);
   });
 
-  it("strips canned filler openers and keeps the answer", async () => {
-    expect(stripFillerOpeners("On it. Right, the missing setting explains the crash.")).toBe(
-      "the missing setting explains the crash.",
+  it("keeps natural openers and trims only incomplete trailing fragments", () => {
+    expect(sanitizeForSpeech("Right now, three pods are serving.")).toBe(
+      "Right now, three pods are serving.",
     );
-    expect(stripFillerOpeners("The short answer is coming now. Roll back to revision 32.")).toBe(
-      "Roll back to revision 32.",
-    );
+    expect(sanitizeForSpeech("Okay, rolling that back now.")).toBe("Okay, rolling that back now.");
+    expect(trimToCompleteSentences("The recorded change cause is missing the chec")).toBe("");
     expect(
-      stripFillerOpeners("Okay, I'll check that now. Let me pull the health, recent deploys, and error logs for checkout-api. Revision 33 is failing."),
-    ).toBe("Revision 33 is failing.");
+      trimToCompleteSentences("Revision 36 used nginx. The recorded change cause is missing the chec"),
+    ).toBe("Revision 36 used nginx.");
+    expect(normalizeCallerSpeech("What is CrashLoopBing in checkout API?")).toBe(
+      "What is crash looping in checkout API?",
+    );
+    expect(normalizeCallerSpeech("Can you check the air logs first?")).toBe(
+      "Can you check the error logs first?",
+    );
+    expect(splitSpeakableSpeech("missing CHECKOUT_DB", false)).toEqual({
+      speak: "missing ",
+      hold: "CHECKOUT_DB",
+    });
+  });
+
+  it("asks the commander to diagnose misheard crash-loop and error-log requests", () => {
+    const prompt = buildSystemPrompt({
+      incidentId: "INC-1",
+      service: "checkout-api",
+    });
+    expect(prompt).toMatch(/CrashLoopBing/);
+    expect(prompt).toMatch(/air logs/);
+    expect(prompt).toMatch(/Do not define CrashLoopBackOff/);
+    expect(prompt).toMatch(/Let me put that plainly/);
   });
 
   it("keeps the SMS offer when postmortem delivery is enabled", () => {

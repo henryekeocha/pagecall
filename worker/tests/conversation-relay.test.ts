@@ -132,6 +132,8 @@ describe("ConversationRelay protocol", () => {
     expect(twiml).toContain("checkout-api");
     expect(twiml).toContain("CrashLoopBackOff");
     expect(twiml).not.toContain("cut to the chase");
+    expect(twiml).toContain("crash looping");
+    expect(twiml).toContain("error logs");
     expect(twiml).toContain('echoPromptFiltering="true"');
     expect(twiml).toContain('welcomeGreetingInterruptible="dtmf"');
     expect(twiml).toContain('interruptible="true"');
@@ -520,6 +522,126 @@ describe("ConversationRelay protocol", () => {
     });
     expect(spokenRelayText(sent)).toMatch(/Checkout API is healthy/);
     expect(spokenRelayText(sent)).not.toMatch(/PIN/);
+  });
+
+  it("restores conversation history after the session is recreated", async () => {
+    const seen: string[] = [];
+    class CaptureClient implements LlmClient {
+      readonly provider = "demo" as const;
+      async *stream(request: LlmStreamRequest): AsyncIterable<LlmStreamEvent> {
+        seen.push(request.messages.map((message) => `${message.role}:${message.content}`).join("|"));
+        yield { type: "token", token: "Looking at the logs now. The new pod is missing checkout DB DSN." };
+        yield { type: "done" };
+      }
+    }
+    const sent: unknown[] = [];
+    const transcripts: Array<{ text: string; interrupted?: boolean; replaceLast?: boolean }> = [];
+    const first = new ConversationSession(new CaptureClient(), {
+      ...hooks(sent),
+      onTranscript: (role, text, extra) => {
+        if (role === "agent" && text && !extra?.partial) {
+          transcripts.push({ text, interrupted: extra?.interrupted, replaceLast: extra?.replaceLast });
+        }
+      },
+    });
+    await first.handle({ type: "setup", callSid: "SIM", from: "+15555550100" });
+    await first.handle({ type: "prompt", voicePrompt: "Can you check the logs?", last: true });
+    const saved = first.snapshot();
+
+    const restored = new ConversationSession(new CaptureClient(), {
+      ...hooks(sent),
+      onTranscript: (role, text, extra) => {
+        if (role === "agent" && text && !extra?.partial) {
+          transcripts.push({ text, interrupted: extra?.interrupted, replaceLast: extra?.replaceLast });
+        }
+      },
+    });
+    restored.restore(saved);
+    await restored.handle({
+      type: "interrupt",
+      utteranceUntilInterrupt: "The new pod is missing checkout DB DSN.",
+      durationUntilInterruptMs: 12000,
+    });
+    expect(transcripts.at(-1)).toMatchObject({
+      text: "Looking at the logs now. The new pod is missing checkout DB DSN.",
+      interrupted: true,
+      replaceLast: true,
+    });
+    await restored.handle({ type: "prompt", voicePrompt: "What should we do?", last: true });
+    expect(seen.at(-1)).toMatch(/user:Can you check the logs/);
+    expect(seen.at(-1)).toMatch(/assistant:Looking at the logs now/);
+  });
+
+  it("lets a new prompt replace an in-flight turn", async () => {
+    const llm = new SlowClient();
+    const sent: unknown[] = [];
+    const session = new ConversationSession(llm, hooks(sent));
+    await session.handle({ type: "setup", callSid: "SIM", from: "+15555550100" });
+    const first = session.handle({
+      type: "prompt",
+      voicePrompt: "Tell me everything.",
+      last: true,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    const second = session.handle({
+      type: "prompt",
+      voicePrompt: "What should we do?",
+      last: true,
+    });
+    await Promise.all([first, second]);
+    expect(llm.aborted || llm.tokensYielded < 4).toBe(true);
+    expect(spokenRelayText(sent)).toMatch(/failing/);
+  });
+
+  it("speaks an identifier split across stream tokens as separate words", async () => {
+    const sent: unknown[] = [];
+    const session = new ConversationSession(
+      new ScriptedSpeechClient(["The only error is missing CHECKOUT_DB", "_DSN on boot."]),
+      hooks(sent),
+    );
+    await session.handle({ type: "prompt", voicePrompt: "Check the logs.", last: true });
+    expect(spokenRelayText(sent)).toContain("checkout DB DSN");
+    expect(spokenRelayText(sent)).not.toContain("DBDSN");
+  });
+
+  it("keeps a natural opener in both speech and the stored reply", async () => {
+    const transcripts: string[] = [];
+    const sent: unknown[] = [];
+    const session = new ConversationSession(
+      new ScriptedSpeechClient(["Okay, rolling that back now. Checkout API is healthy."]),
+      {
+        ...hooks(sent),
+        onTranscript: (role, text, extra) => {
+          if (role === "agent" && text && !extra?.partial) transcripts.push(text);
+        },
+      },
+    );
+    await session.handle({ type: "prompt", voicePrompt: "Roll it back.", last: true });
+    expect(spokenRelayText(sent)).toBe("Okay, rolling that back now. Checkout API is healthy.");
+    expect(transcripts.at(-1)).toBe("Okay, rolling that back now. Checkout API is healthy.");
+  });
+
+  it("ends an interrupted reply on a complete sentence", async () => {
+    const transcripts: string[] = [];
+    const sent: unknown[] = [];
+    const session = new ConversationSession(
+      new ScriptedSpeechClient([
+        "Revision 36 used nginx. The recorded change cause is missing the chec",
+      ]),
+      {
+        ...hooks(sent),
+        onTranscript: (role, text, extra) => {
+          if (role === "agent" && extra?.interrupted) transcripts.push(text);
+        },
+      },
+    );
+    await session.handle({ type: "prompt", voicePrompt: "Tell me everything.", last: true });
+    await session.handle({
+      type: "interrupt",
+      utteranceUntilInterrupt: "Revision 36 used nginx. The recorded change cause is missing the chec",
+      durationUntilInterruptMs: 500,
+    });
+    expect(transcripts.at(-1)).toBe("Revision 36 used nginx.");
   });
 
   it("keeps interrupted agent text in the transcript", async () => {
